@@ -308,13 +308,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             )
             self.ssm_state_shape = [nheads, *state_shape]
             if self.ssm_state_dtype == torch.int8 and (
-                spec_config is not None
-                or kwargs.get("is_disagg", False)
-                or conv_state_layout != "q_k_v"
+                kwargs.get("is_disagg", False) or conv_state_layout != "q_k_v"
             ):
                 raise NotImplementedError(
                     "mamba_ssm_cache_dtype=int8 supports only Gated-DeltaNet models without "
-                    "speculative decoding or disaggregated serving"
+                    "disaggregated serving"
                 )
             # TP-mismatch disaggregated transfers split the flat convolution
             # state at the semantic boundaries selected by the layout.

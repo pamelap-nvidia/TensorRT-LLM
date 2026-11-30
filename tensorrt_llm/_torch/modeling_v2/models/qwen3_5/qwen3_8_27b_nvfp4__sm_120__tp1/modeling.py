@@ -48,17 +48,21 @@ certifies the whole.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
-    fp4_quantize,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.activation.fused_sigmoid_mul_inplace import (  # noqa: E501
     fused_sigmoid_mul_inplace,
 )
@@ -71,16 +75,19 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.ssm.reset_recurrent_state_rows import (  # noqa: E501
     reset_recurrent_state_rows,
 )
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata, RopeParams
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.autotuner import AutoTuner
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_speculative import (
+    MTPForCausalLM,
+    SpecDecOneEngineForCausalLM,
+    _slice_spec_position_ids,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
+from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from . import weights as _weights
 from .cache_manager import Qwen3827BSm120Tp1CacheManager
@@ -101,6 +108,7 @@ from .ops.norm.gemma_add_rmsnorm_1row import gemma_add_rmsnorm_1row
 from .ops.norm.gemma_add_rmsnorm_early_trigger import gemma_add_rmsnorm_early_trigger
 from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
+from .ops.ssm._gdn_verify import conv_snapshots, gdn_verify
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated_delta_rule_q8
 from .ops.ssm.gdn_decode_t1 import gdn_decode_t1
@@ -215,6 +223,11 @@ class _Bound(NamedTuple):
     conv: dict
     ssm: dict
     attn_buffers: AttentionSm120Buffers
+    # Speculation only: the manager's per-step recurrent snapshots by GDN layer, `[batch, steps,
+    # ...]`; the verify step writes the state after each of its tokens there and the manager's
+    # `update_mamba_states` promotes the accepted one.
+    int_ssm: dict | None = None
+    int_conv: dict | None = None
 
 
 class _Layer(NamedTuple):
@@ -247,9 +260,17 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         assert mapping.tp_size == 1 and mapping.pp_size == 1, "tp1 target"
         assert not mapping.enable_attention_dp, "tp1 target"
         assert model_config.torch_dtype == torch.bfloat16, model_config.torch_dtype
-        assert getattr(model_config, "spec_config", None) is None, (
-            "this target implements no speculative decoding"
-        )
+        self.spec_config = getattr(model_config, "spec_config", None)
+        # Verify width of a generation request: its last accepted token plus the drafts.
+        self.spec_width = 1 + self.spec_config.max_draft_len if self.spec_config is not None else 1
+        self._p = 1  # this step's verify width (`begin_step`)
+        # The built-in drafter's view of the target: the embedding and the aux streams.
+        self.embed_tokens = _EmbedTokens(self)
+        self.aux_stream_dict = {
+            AuxStreamType.Attention: torch.cuda.Stream(),
+            AuxStreamType.MoeShared: torch.cuda.Stream(),
+            AuxStreamType.MoeSharedGate: torch.cuda.Stream(),
+        }
         assert not cfg.tie_word_embeddings, "untied lm_head"
         assert not cfg.attention_bias, "no q/k/v/o bias"
         assert cfg.hidden_act == "silu", "SwiGLU over a silu gate"
@@ -417,7 +438,32 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
             max_seqs=md.max_num_sequences or md.max_num_requests,
             device=self.w["embed"].device,
         )
-        self._bound = _Bound(cm, pool_idx, conv, ssm, attn_buffers)
+        int_ssm = int_conv = None
+        if self.spec_config is not None:
+            for name in ("is_speculative", "mamba_layer_cache"):
+                assert hasattr(cm, name), f"{type(cm).__name__} has no {name}"
+            assert cm.is_speculative(), (
+                f"{type(cm).__name__} allocated no per-step recurrent buffers for speculation"
+            )
+            caches = {i: cm.mamba_layer_cache(i) for i in self.gdn_layers}
+            int_ssm = {i: c.intermediate_ssm for i, c in caches.items()}
+            int_conv = {i: c.intermediate_conv_window for i, c in caches.items()}
+            g0 = self.gdn_layers[0]
+            assert int_ssm[g0] is not None and int_conv[g0] is not None, (
+                "the cache manager runs the cached-replay verify path; this target writes per-step "
+                "snapshots: start the server with TRTLLM_USE_GDN_REPLAY=0"
+            )
+            assert (
+                int_ssm[g0].dtype == ssm0.dtype
+                and tuple(int_ssm[g0].shape[2:]) == tuple(ssm0.shape[1:])
+                and int_ssm[g0].shape[1] >= self.spec_width
+            ), (int_ssm[g0].dtype, tuple(int_ssm[g0].shape), tuple(ssm0.shape))
+            assert (
+                int_conv[g0].dtype == conv0.dtype
+                and tuple(int_conv[g0].shape[2:]) == tuple(conv0.shape[1:])
+                and int_conv[g0].shape[1] >= self.spec_width
+            ), (int_conv[g0].dtype, tuple(int_conv[g0].shape), tuple(conv0.shape))
+        self._bound = _Bound(cm, pool_idx, conv, ssm, attn_buffers, int_ssm, int_conv)
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
@@ -430,6 +476,7 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         inputs_embeds,
         lora_params,
         return_context_logits,
+        spec_metadata=None,
     ) -> None:
         """Check what holds for every step, bind the cache manager, choose the target and
         let it prepare the step's host-side state."""
@@ -446,7 +493,13 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         )
         if self._bound is None or attn_metadata.kv_cache_manager is not self._bound.cm:
             self._bind_cache_manager(attn_metadata)
-        self._select_target(attn_metadata).prepare(attn_metadata, return_context_logits)
+        assert (spec_metadata is not None) == (self.spec_config is not None), (
+            "spec_metadata must arrive exactly when a speculative_config is set"
+        )
+        # Every generation request carries its last accepted token and the drafts of the step.
+        self._p = 1 if spec_metadata is None else 1 + int(spec_metadata.runtime_draft_len)
+        assert self._p <= self.spec_width, (self._p, self.spec_width)
+        self._select_target(attn_metadata).prepare(attn_metadata, return_context_logits, self._p)
         self._step_begun = True
 
     def forward(
@@ -643,6 +696,79 @@ def _qkv_views(core, mixed_qkv: torch.Tensor):
 # ---------------------------------------------------------------- prefill ---
 
 
+def _load_mtp_weights(layer: nn.Module, weights: dict) -> None:
+    """Fill the built-in MTP layer (bf16, the modules' own `load_weights` for the fused
+    projections) from the checkpoint's `mtp.*` tensors."""
+
+    def g(key: str) -> torch.Tensor:
+        assert f"mtp.{key}" in weights, f"checkpoint key missing: mtp.{key}"
+        return _weights._materialize(weights[f"mtp.{key}"])
+
+    def one(module, key: str) -> None:
+        module.load_weights(weights=[{"weight": g(key)}])
+
+    def fused(module, *keys: str) -> None:
+        module.load_weights(weights=[{"weight": g(k)} for k in keys])
+
+    def norm(module, key: str) -> None:
+        src = g(key)
+        module.weight.data.copy_(src.to(module.weight.device, module.weight.dtype))
+
+    a = "layers.0.self_attn"
+    fused(
+        layer.self_attn.qkv_proj, f"{a}.q_proj.weight", f"{a}.k_proj.weight", f"{a}.v_proj.weight"
+    )
+    one(layer.self_attn.o_proj, f"{a}.o_proj.weight")
+    norm(layer.self_attn.q_norm, f"{a}.q_norm.weight")
+    norm(layer.self_attn.k_norm, f"{a}.k_norm.weight")
+    m = "layers.0.mlp"
+    fused(layer.mlp.mlp.gate_up_proj, f"{m}.gate_proj.weight", f"{m}.up_proj.weight")
+    one(layer.mlp.mlp.down_proj, f"{m}.down_proj.weight")
+    norm(layer.input_layernorm, "layers.0.input_layernorm.weight")
+    norm(layer.post_attention_layernorm, "layers.0.post_attention_layernorm.weight")
+    one(layer.fc, "fc.weight")
+    norm(layer.pre_fc_norm_embedding, "pre_fc_norm_embedding.weight")
+    norm(layer.pre_fc_norm_hidden, "pre_fc_norm_hidden.weight")
+    norm(layer.shared_head.norm, "norm.weight")
+
+
+class _EmbedTokens(nn.Module):
+    """The target's embedding as the built-in drafter's `embed_tokens` (not a submodule)."""
+
+    def __init__(self, core) -> None:
+        super().__init__()
+        self._core = (core,)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return masked_embedding_gather(input_ids, self._core[0].w["embed"])
+
+
+def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.Tensor:
+    """One GDN layer over `n` generation requests of `p` rows each (request-major). The conv
+    advances through the `p` tokens in `p` launches (in place on the rows, as a decode step);
+    the recurrence is one launch that carries each request's state through all `p` tokens and
+    stores the state after every token to the manager's per-step buffers (the conv's
+    snapshots are taken first, from the window before the step), so `update_mamba_states`
+    can promote the state after any accepted token. The state pool itself is not written.
+    Returns the recurrence output `[n * p, HV, V]`."""
+    w = core.w
+    bound = core._bound
+    conv, ssm = bound.conv[i], bound.ssm[i]
+    int_conv, int_ssm = bound.int_conv[i], bound.int_ssm[i]
+    o = torch.empty(
+        [n * p, core.num_v_heads, core.head_v_dim], dtype=mixed_qkv.dtype, device=mixed_qkv.device
+    )
+    conv_snapshots(mixed_qkv, conv, slots, int_conv, n, p)
+    rows = mixed_qkv.view(n, p, mixed_qkv.shape[1])
+    for t in range(p):
+        causal_conv1d_update(
+            rows[:, t], conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
+        )
+    q, k, v = _qkv_views(core, mixed_qkv)
+    gdn_verify(q, k, v, a, b, w[f"l{i}_A_log"], w[f"l{i}_dt_bias"], ssm, slots, int_ssm, o, n, p)
+    return o
+
+
 class _PrefillStep(NamedTuple):
     """One step's host-side state, built by `PrefillTarget.prepare`."""
 
@@ -672,13 +798,15 @@ class PrefillTarget:
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         return _step_args(md, md.num_contexts, md.num_ctx_tokens)
 
-    def prepare(self, md, return_context_logits: bool) -> None:
+    def prepare(self, md, return_context_logits: bool, p: int = 1) -> None:
         if self._contract_pending:
             try:
                 self.step_args(md)
             except AttributeError as exc:
                 raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
             self._contract_pending = False
+        self._p = p
+        spec = self.core.spec_config is not None
         assert md.padded_num_tokens is None, (
             "a padded prefill step: this target runs prefill steps eagerly and unpadded"
         )
@@ -688,8 +816,8 @@ class PrefillTarget:
         num_prefills = md.num_contexts
         num_decodes = batch - num_prefills
         num_prefill_tokens = md.num_ctx_tokens
-        assert num_tokens - num_prefill_tokens == num_decodes, (
-            "one query row per generation sequence"
+        assert num_tokens - num_prefill_tokens == num_decodes * p, (
+            "every generation sequence carries the step's verify width"
         )
         si_all = mm.state_indices[:batch]
         si_p, si_d = torch.split(si_all, [num_prefills, num_decodes], 0)
@@ -703,26 +831,54 @@ class PrefillTarget:
         # Without context logits only each context's last row of the final layer is read;
         # when every context ends in the same last q-tile, the leading q-tiles of the final
         # layer's context attention are never read.
+        # Speculation: the drafter reads the final hidden state of every row, so none is skipped.
         skip = (
-            not return_context_logits
+            not spec
+            and not return_context_logits
             and num_q_tiles >= 2
             and min(ctx_lens) > _FMHA_Q_TILE * (num_q_tiles - 1)
         )
         row_slice = None
         if (
-            not return_context_logits
+            not spec
+            and not return_context_logits
             and num_tokens >= _ROW_SLICE_MIN_ROWS
             and batch < num_tokens
             and not AutoTuner.get().is_tuning_mode
         ):
             # The rows the logits processor reads, in its order.
             row_slice = torch.cumsum(md.seq_lens_cuda[:batch], dim=0, dtype=torch.long) - 1
+        attn = self.step_args(md)
+        if p > 1 and num_decodes > 0:
+            # The verify rows run through the context FMHA as chunked-context requests of `p`
+            # rows each, beside the real contexts: one pass, causal over the cached prefix.
+            q_dev = md.prompt_lens_cuda_runtime
+            q_cpu = md.prompt_lens_cpu_runtime
+            host_kv = md.kv_lens_runtime.clone()
+            host_kv[num_prefills:batch] += p - 1
+            attn.update(
+                num_contexts=batch,
+                num_ctx_tokens=num_tokens,
+                context_lengths=torch.cat(
+                    [
+                        q_dev[:num_prefills],
+                        torch.full((num_decodes,), p, dtype=q_dev.dtype, device=q_dev.device),
+                    ]
+                ),
+                host_context_lengths=torch.cat(
+                    [
+                        q_cpu[:num_prefills],
+                        torch.full((num_decodes,), p, dtype=q_cpu.dtype, device=q_cpu.device),
+                    ]
+                ),
+                host_past_key_value_lengths=host_kv,
+            )
         self._step = _PrefillStep(
             num_tokens=num_tokens,
             num_prefill_tokens=num_prefill_tokens,
             num_prefills=num_prefills,
             num_decodes=num_decodes,
-            attn=self.step_args(md),
+            attn=attn,
             si_p=si_p,
             si_d=si_d,
             hi_p=hi_p,
@@ -810,7 +966,18 @@ class PrefillTarget:
         if not step.all_initial_states:
             # A context carrying nothing starts from a zeroed slot.
             reset_recurrent_state_rows(ssm, step.si_p, step.hi_p, conv)
-        if step.num_decodes > 0:
+        if step.num_decodes > 0 and self._p > 1:
+            out[0, P:rows] = _verify_gdn(
+                core,
+                i,
+                mixed_qkv[P:rows],
+                a[P:rows],
+                b[P:rows],
+                step.si_d,
+                step.num_decodes,
+                self._p,
+            )
+        elif step.num_decodes > 0:
             # The generation riders: the conv step, then the single-token recurrence.
             mq_d = mixed_qkv[P:rows]
             causal_conv1d_update(
@@ -887,7 +1054,7 @@ class DecodeTarget:
         graph would freeze whatever it read."""
         return _step_args(md, num_contexts=0, num_ctx_tokens=0)
 
-    def prepare(self, md, return_context_logits: bool) -> None:
+    def prepare(self, md, return_context_logits: bool, p: int = 1) -> None:
         if self._contract_pending:
             try:
                 self.step_args(md)
@@ -895,6 +1062,10 @@ class DecodeTarget:
                 raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
             self._contract_pending = False
         self._attn = self.step_args(md)
+        self._p = p
+        # The verify rows' attention: `p` single-token steps, the t-th one as if only the first
+        # t + 1 of the request's tokens existed (host lengths here, device lengths per forward).
+        self._host_kv = [self._attn["host_past_key_value_lengths"] - (p - 1 - t) for t in range(p)]
 
     rows_selected = False
 
@@ -917,18 +1088,42 @@ class DecodeTarget:
             core.mrope_section,
         )
         attn_out = torch.empty([rows, core.q_width], dtype=x.dtype, device=x.device)
-        attention_sm120(
-            qkv,
-            attn_out,
-            layer_idx=core._bound.pool_idx[i],
-            kv_scale_orig_quant=core.kv_scale_orig_quant,
-            kv_scale_quant_orig=core.kv_scale_quant_orig,
-            buffers=core._bound.attn_buffers,
-            q_scaling=_Q_SCALING,
-            skip_leading_q_tiles=False,
-            shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
-            **self._attn,
-        )
+        p = self._p
+        if p == 1:
+            attention_sm120(
+                qkv,
+                attn_out,
+                layer_idx=core._bound.pool_idx[i],
+                kv_scale_orig_quant=core.kv_scale_orig_quant,
+                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                buffers=core._bound.attn_buffers,
+                q_scaling=_Q_SCALING,
+                skip_leading_q_tiles=False,
+                shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
+                **self._attn,
+            )
+        else:
+            n = rows // p
+            base = torch.arange(n, device=x.device) * p
+            for t in range(p):
+                idx = base + t
+                args = dict(self._attn)
+                args["sequence_length"] = self._seq_t[t]
+                args["host_past_key_value_lengths"] = self._host_kv[t]
+                out_t = torch.empty([n, core.q_width], dtype=x.dtype, device=x.device)
+                attention_sm120(
+                    qkv.index_select(0, idx),
+                    out_t,
+                    layer_idx=core._bound.pool_idx[i],
+                    kv_scale_orig_quant=core.kv_scale_orig_quant,
+                    kv_scale_quant_orig=core.kv_scale_quant_orig,
+                    buffers=core._bound.attn_buffers,
+                    q_scaling=_Q_SCALING,
+                    skip_leading_q_tiles=False,
+                    shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
+                    **args,
+                )
+                attn_out.index_copy_(0, idx, out_t)
         return _attention_out(core, L, attn_out, gate, rows)
 
     def _gdn(self, L: _Layer, x, slots, rows: int):
@@ -937,7 +1132,9 @@ class DecodeTarget:
         w = core.w
         bound = core._bound
         conv, ssm = bound.conv[i], bound.ssm[i]
-        conv_fused = rows <= _GDN_CONV_FUSED_MAX_ROWS
+        p = self._p
+        # The fused conv step is single-token: a verify step runs the conv per token.
+        conv_fused = p == 1 and rows <= _GDN_CONV_FUSED_MAX_ROWS
         if conv_fused:
             g = core.copies[f"l{i}_qkvz_gv"]
 
@@ -967,6 +1164,9 @@ class DecodeTarget:
             disable_on_compile=True,
         )
         mixed_qkv, z, a, b = _split_gdn(core, proj, ba)
+        if p > 1:
+            o = _verify_gdn(core, i, mixed_qkv, a, b, slots, rows // p, p)
+            return _gdn_out(core, i, o, z, rows)
         if not conv_fused:
             causal_conv1d_update(
                 mixed_qkv, conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
@@ -997,7 +1197,12 @@ class DecodeTarget:
         core = self.core
         rows = (input_ids if input_ids is not None else inputs_embeds).shape[0]
         positions = position_ids.reshape(3, -1)
-        slots = attn_metadata.mamba_metadata.state_indices[:rows]
+        p = self._p
+        assert rows % p == 0, (rows, p)
+        slots = attn_metadata.mamba_metadata.state_indices[: rows // p]
+        if p > 1:
+            seq = self._attn["sequence_length"]
+            self._seq_t = [seq - (p - 1 - t) for t in range(p)]
         h = (
             inputs_embeds
             if inputs_embeds is not None
@@ -1029,7 +1234,9 @@ class _LMHead(nn.Module):
         self.vocab_size_padded = core.vocab
         self.num_embeddings = core.vocab
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        # The built-in drafter calls with `mapping_lm_head_tp=` and `is_spec_decoding_head=`:
+        # one rank, nothing to map.
         core = self._core[0]
         rows = hidden_states.shape[0]
         if AutoTuner.get().is_tuning_mode:
@@ -1069,7 +1276,7 @@ _RUNTIME_HOOKS = RuntimeHooks(kv_cache_manager_cls=Qwen3827BSm120Tp1CacheManager
 
 
 class ModelingV2Qwen3827BNvfp4Sm120Tp1(
-    DecoderModelForCausalLM[Qwen3827BTp1ModelingV2, PretrainedConfig]
+    SpecDecOneEngineForCausalLM[Qwen3827BTp1ModelingV2, PretrainedConfig]
 ):
     @classmethod
     def get_ssm_state_pool_geometry(
@@ -1099,10 +1306,18 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
             "pretrained_config carries no text_config"
         )
         composite = cfg
+        spec_config = getattr(model_config, "spec_config", None)
+        if spec_config is not None:
+            # Per-step recurrent snapshots (promoted by `update_mamba_states`), not the cached
+            # replay, whose history is laid out for another state encoding.
+            os.environ["TRTLLM_USE_GDN_REPLAY"] = "0"
         # Everything that sizes the pools reads `model_config.pretrained_config`; the engine
         # keeps its own reference to this ModelConfig, so the swap is in place.
         model_config.pretrained_config = text
-        super().__init__(
+        # Not `SpecDecOneEngineForCausalLM.__init__`: it would build the drafter from this
+        # config's mixed-precision quantization; the dense bf16 drafter is built below.
+        DecoderModelForCausalLM.__init__(
+            self,
             Qwen3827BTp1ModelingV2(model_config, composite),
             config=model_config,
             hidden_size=text.hidden_size,
@@ -1112,6 +1327,43 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
         # replaced before materialization so it never takes storage.
         self.lm_head = _LMHead(self.model)
         self.logits_processor = LogitsProcessor()
+        self.draft_model = None
+        self.draft_config = None
+        self.spec_worker = None
+        self.use_separate_draft_kv_cache = False
+        self.spec_config = spec_config
+        self.spec_decode_fast_paths = False
+        if spec_config is not None:
+            self._build_drafter(model_config, text, spec_config)
+        self.layer_idx = -1
+
+    def _build_drafter(self, model_config: ModelConfig, text, spec_config) -> None:
+        """The engine's one-model MTP drafter around the checkpoint's single MTP layer: the
+        built-in Qwen3.5 MTP layer (bf16: the checkpoint excludes `mtp*` from quantization),
+        sharing this target's embedding and `lm_head`, and the engine's MTP worker."""
+        if getattr(text, "num_nextn_predict_layers", None) is None:
+            text.num_nextn_predict_layers = int(getattr(text, "mtp_num_hidden_layers", 1))
+        quant = QuantConfig(kv_cache_quant_algo=model_config.quant_config.kv_cache_quant_algo)
+        mtp_config = model_config.copy_with(quant_config=quant, quant_config_dict=None)
+        self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
+        self.draft_model = MTPForCausalLM(
+            mtp_config, text.num_hidden_layers, self.lm_head, self.model
+        )
+        self.epilogue.append(self.draft_model)
+        self.spec_worker = get_spec_worker(
+            spec_config,
+            model_config,
+            model_config.mapping.mapping_for_full_rows(),
+            use_separate_draft_kv_cache=self.use_separate_draft_kv_cache,
+            key_exchange=None,
+            spec_decode_fast_paths=False,
+        )
+        assert self.spec_worker is not None, (
+            f"the engine resolved no spec worker for {spec_config.spec_dec_mode!r}"
+        )
+        self.spec_worker.set_draft_model(self.draft_model)
+        self.spec_worker.set_target_model(self)
+        self.epilogue.append(self.spec_worker)
 
     def validate_request(self, request) -> None:
         """Admission check, run by the executor on every new request: an image or video
@@ -1130,7 +1382,9 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
         lora_params: dict | None = None,
         **kwargs,
     ):
-        assert spec_metadata is None, "this target implements no speculative decoding"
+        assert (spec_metadata is not None) == (self.spec_worker is not None), (
+            "spec_metadata must arrive exactly when a speculative_config is set"
+        )
         # Backstop only: `validate_request` refuses media at admission, where the error
         # fails that one request instead of the whole step.
         if any(
@@ -1145,6 +1399,7 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
             inputs_embeds,
             lora_params,
             return_context_logits,
+            spec_metadata,
         )
         target = self.model._select_target(attn_metadata)
         hidden = self.model(
@@ -1153,14 +1408,47 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
         )
-        # A row-sliced final layer already returned exactly the rows the processor reads.
-        return self.logits_processor.forward(
-            hidden, self.lm_head, attn_metadata, return_context_logits or target.rows_selected
+        if self.spec_worker is None:
+            # A row-sliced final layer already returned exactly the rows the processor reads.
+            return self.logits_processor.forward(
+                hidden, self.lm_head, attn_metadata, return_context_logits or target.rows_selected
+            )
+        # Speculation: every row's final hidden state goes to the worker, which verifies the
+        # drafts, accepts, and drafts again.
+        if attn_metadata.padded_num_tokens is not None:
+            hidden = hidden[: attn_metadata.num_tokens]
+        logits, vocab_sharded = self._verify_logits(hidden, attn_metadata, spec_metadata)
+        spec_position_ids = position_ids
+        if attn_metadata.padded_num_tokens is not None:
+            input_ids = input_ids[: attn_metadata.num_tokens]
+            spec_position_ids = _slice_spec_position_ids(position_ids, attn_metadata.num_tokens)
+        return self.spec_worker(
+            input_ids=input_ids,
+            position_ids=spec_position_ids,
+            hidden_states=hidden,
+            logits=logits,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=self.draft_model,
+            resource_manager=kwargs.get("resource_manager"),
+            **({"vocab_sharded_logits": True} if vocab_sharded else {}),
         )
 
     def load_weights(self, weights, *args, **kwargs):
+        mtp = (
+            {k: weights[k] for k in list(weights.keys()) if k.startswith("mtp.")}
+            if self.draft_model is not None
+            else None
+        )
         _weights.MODEL_WEIGHTS.load(self, weights)
+        if mtp is not None:
+            _load_mtp_weights(self.draft_model.mtp_layers[0], mtp)
+
+    def cache_derived_state(self) -> None:
+        # Not the speculative base's: it builds fused draft heads from a bf16 `lm_head` weight.
+        DecoderModelForCausalLM.cache_derived_state(self)
 
     def post_load_weights(self):
-        super().post_load_weights()
+        # Not the speculative base's: it prepares vocabulary-sharded sampling of a bf16 head.
+        DecoderModelForCausalLM.post_load_weights(self)
         self.model.post_load_weights()

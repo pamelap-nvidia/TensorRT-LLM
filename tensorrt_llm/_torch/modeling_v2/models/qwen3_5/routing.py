@@ -197,6 +197,14 @@ def _check_layer_pattern(text) -> None:
         )
 
 
+def _spec_supported(spec_config) -> bool:
+    """No speculation, or one-model MTP-Eagle (the engine's MTP worker verifies, accepts and
+    drafts around this target's forward; the draft layer is the built-in Qwen3.5 MTP layer)."""
+    if spec_config is None:
+        return True
+    return bool(spec_config.spec_dec_mode.is_mtp_eagle_one_model())
+
+
 @routes("Qwen3_5ForConditionalGeneration")
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
@@ -234,13 +242,14 @@ def route(
     )
     recipe = _mixed_precision_recipe(model_config)
 
-    # Qwen3.8-27B-NVFP4 on one RTX PRO 6000 Blackwell (sm120), no speculative decoding.
+    # Qwen3.8-27B-NVFP4 on one RTX PRO 6000 Blackwell (sm120), without speculative decoding or
+    # with one-model MTP-Eagle (the engine's MTP worker around this target's forward).
     if (
         compute_capability == (12, 0)
         and shape == _TEXT_SHAPE
         and recipe
         and mapping.world_size == 1
-        and spec_config is None
+        and _spec_supported(spec_config)
     ):
         # Decline before the import: importing the target loads its native library.
         _check_layer_pattern(text)
@@ -262,5 +271,6 @@ def route(
         f"{'the' if recipe else 'not the'} FP8/NVFP4 MIXED_PRECISION recipe, "
         f"{mapping.world_size} ranks, speculative decoding "
         f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}; "
-        "the one qwen3_5 target is Qwen3.8-27B-NVFP4 on sm120, tp1, without speculative decoding"
+        "the one qwen3_5 target is Qwen3.8-27B-NVFP4 on sm120, tp1, with one-model MTP-Eagle or "
+        "without speculative decoding"
     )
