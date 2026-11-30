@@ -26,7 +26,8 @@ KV cache (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool
 (`kv_cache_config.mamba_ssm_cache_dtype='int8'`: per slot `[48, 260, 128]` int8 bytes, 128
 rows of int16 codes (two byte rows each) plus four rows of fp32 row scales), on the V2 hybrid
 cache manager; MTP-Eagle one-model speculation (the engine's MTP worker around this target,
-verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset); eager
+verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset and its
+MLP on NVFP4 copies); eager
 prefill steps.
 
 **Attention** runs on the target's own op (`ops/attention/attention_sm120`, `csrc/`): the
@@ -1378,8 +1379,13 @@ class DecodeTarget:
 #: the head); "full", the full head; else the path of a JSON ``{"ids": [...]}`` subset. The drafter
 #: projects onto the subset only and the spec worker maps subset indices to target ids (its d2t).
 _DRAFT_VOCAB_ENV = "TRTLLM_Q27_DRAFT_VOCAB"
-#: "1": the MTP layer's bf16 linears run on load-time NVFP4 copies on the target's decode GEMMs.
+#: The MTP layer's bf16 linears that run on load-time NVFP4 copies on the target's decode GEMMs:
+#: unset, the MLP's ("mlp": gate_up and down, ~63% of the layer's bytes); "0", none; "1", all;
+#: else comma-separated substrings of their module names. AgentX on RTX PRO 6000: the MLP alone
+#: shortens a 1-request verify step ~4% for ~2% less acceptance (+4.5% p90 interactivity at 1 and
+#: 4 lanes); every linear loses 5-7% acceptance at long context.
 _DRAFT_NVFP4_ENV = "TRTLLM_Q27_DRAFT_NVFP4"
+_DRAFT_NVFP4_DEFAULT = "mlp"
 #: The CUDA-core NVFP4 GEMV's rows and K values (`nvfp4W4a16Gemv.cu`); Marlin W4A16 otherwise.
 _GEMV_MAX_ROWS = 4
 _GEMV_K = (5120, 6144)
@@ -1684,8 +1690,8 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
             self._tune_drafter()
 
     def _tune_drafter(self) -> None:
-        """The draft-chain reductions (`_DRAFT_VOCAB_ENV` on by default, `_DRAFT_NVFP4_ENV` opt-in), built
-        after the core's weight copies and before warmup captures the decode graphs."""
+        """The draft-chain reductions (`_DRAFT_VOCAB_ENV` and `_DRAFT_NVFP4_ENV`, both on by default),
+        built after the core's weight copies and before warmup captures the decode graphs."""
         core = self.model
         device = core.w["embed"].device
         spec = os.environ.get(_DRAFT_VOCAB_ENV)
@@ -1697,17 +1703,20 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
                 f"qwen3_5 target: draft lm_head over {ids.numel()} of {core.vocab} tokens "
                 f"({spec or 'bundled draft_vocab.py'})"
             )
-        if os.environ.get(_DRAFT_NVFP4_ENV, "0") == "1":
-            n = 0
+        nvfp4 = os.environ.get(_DRAFT_NVFP4_ENV, _DRAFT_NVFP4_DEFAULT)
+        if nvfp4 != "0":
+            keys = None if nvfp4 == "1" else [k for k in nvfp4.split(",") if k]
+            names = []
             for layer in self.draft_model.mtp_layers:
-                for _, mod in layer.named_modules():
+                for name, mod in layer.named_modules():
                     if (
                         isinstance(mod, Linear)
+                        and (keys is None or any(k in name for k in keys))
                         and getattr(mod, "weight", None) is not None
                         and mod.weight.dtype == torch.bfloat16
                         and mod.weight.dim() == 2
                         and getattr(mod, "bias", None) is None
                     ):
                         mod.forward = _Nvfp4Proj(_bf16_to_nvfp4_values(mod.weight.data))
-                        n += 1
-            logger.info(f"qwen3_5 target: {n} MTP-layer linears on NVFP4 decode copies")
+                        names.append(name)
+            logger.info(f"qwen3_5 target: MTP-layer linears on NVFP4 decode copies: {names}")
