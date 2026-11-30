@@ -25,7 +25,9 @@ capacity.
 KV cache (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool
 (`kv_cache_config.mamba_ssm_cache_dtype='int8'`: per slot `[48, 260, 128]` int8 bytes, 128
 rows of int16 codes (two byte rows each) plus four rows of fp32 row scales), on the V2 hybrid
-cache manager; no speculative decoding; eager prefill steps.
+cache manager; MTP-Eagle one-model speculation (the engine's MTP worker around this target,
+verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset); eager
+prefill steps.
 
 **Attention** runs on the target's own op (`ops/attention/attention_sm120`, `csrc/`): the
 engine's KV-cache append, then the target's context FMHA (base-2 softmax, last q-tile KV
@@ -81,14 +83,17 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     _slice_spec_position_ids,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from . import draft_vocab as _draft_vocab
 from . import weights as _weights
 from .cache_manager import Qwen3827BSm120Tp1CacheManager
 from .ops.activation.sigmoid_mul_nvfp4 import sigmoid_mul_nvfp4
@@ -108,6 +113,7 @@ from .ops.norm.gemma_add_rmsnorm_1row import gemma_add_rmsnorm_1row
 from .ops.norm.gemma_add_rmsnorm_early_trigger import gemma_add_rmsnorm_early_trigger
 from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
+from .ops.quantization import _nvfp4_recipes as _recipes
 from .ops.ssm._gdn_verify import conv_snapshots, gdn_verify
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated_delta_rule_q8
@@ -1233,6 +1239,88 @@ class DecodeTarget:
 # ------------------------------------------------------------------ shell ---
 
 
+# ---------------------------------------------------------------- drafter ---
+# The MTP draft chain (three draft steps per verify step) reads the bf16 MTP layer and the full
+# NVFP4 lm_head once per draft step, ~1.6 GB per step: about 3.3 ms of an 18 ms verify step at
+# batch 1. Two reductions (draft quality only: verification reads the full target head,
+# so the output is unchanged; a worse draft only lowers acceptance):
+#: The drafter's lm_head vocabulary: unset, the bundled frequency subset (`draft_vocab.py`, ~1/5 of
+#: the head); "full", the full head; else the path of a JSON ``{"ids": [...]}`` subset. The drafter
+#: projects onto the subset only and the spec worker maps subset indices to target ids (its d2t).
+_DRAFT_VOCAB_ENV = "TRTLLM_Q27_DRAFT_VOCAB"
+#: "1": the MTP layer's bf16 linears run on load-time NVFP4 copies on the target's decode GEMMs.
+_DRAFT_NVFP4_ENV = "TRTLLM_Q27_DRAFT_NVFP4"
+#: The CUDA-core NVFP4 GEMV's rows and K values (`nvfp4W4a16Gemv.cu`); Marlin W4A16 otherwise.
+_GEMV_MAX_ROWS = 4
+_GEMV_K = (5120, 6144)
+
+
+def _bf16_to_nvfp4_values(w: torch.Tensor) -> "_recipes.Nvfp4Values":
+    """NVFP4 decode values of a bf16 weight ``[N, K]``: power-of-two global scale
+    ``g = 2^ceil(log2(amax / 2688))`` (largest block scale fits E4M3, Marlin carries ``g`` exactly)
+    and ``fp4_quantize(w, 1 / g)``; ``W ~= e2m1 * sf * g``."""
+    n, k = w.shape
+    amax = w.float().abs().amax().clamp(min=torch.finfo(torch.float32).tiny)
+    g = torch.exp2(torch.ceil(torch.log2(amax / (448.0 * 6.0))))
+    packed, sf_swizzled = torch.ops.trtllm.fp4_quantize(
+        w.to(torch.bfloat16).contiguous(), (1.0 / g).reshape(1).float(), _SF_VEC, False, True
+    )
+    sf = torch.ops.trtllm.block_scale_interleave_reverse(
+        sf_swizzled.view((n + 127) // 128 * 128, -1)
+    )
+    sf = sf[:n, : k // _SF_VEC].contiguous().view(torch.uint8)
+    return _recipes.Nvfp4Values(packed.view(torch.uint8), sf, g.reshape(()).float())
+
+
+class _Nvfp4Proj:
+    """``x @ W.T`` over NVFP4 decode copies of ``W`` ``[N, K]`` (bf16 out): the CUDA-core GEMV up to
+    four rows where it has the K, W4A16 Marlin otherwise. ``N`` must be a multiple of 128."""
+
+    def __init__(self, values: "_recipes.Nvfp4Values") -> None:
+        self.n, self.k = values.packed.shape[0], values.packed.shape[1] * 2
+        assert self.n % 128 == 0, ("Marlin pads N to 128; pad the weight", self.n)
+        self.gv = _recipes.gemv_layout(values) if self.k in _GEMV_K else None
+        self.mw = _recipes.marlin_pack(values)
+
+    def __call__(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        shape = x.shape
+        x = x.reshape(-1, self.k)
+        rows = x.shape[0]
+        if self.gv is not None and rows <= _GEMV_MAX_ROWS:
+            y = nvfp4_w4a16_gemv(x, self.gv.weight, self.gv.weight_sf, self.gv.global_scale)
+        else:
+            y = _marlin(self.mw, x, rows, launch_hint=0)
+        return y.reshape(*shape[:-1], self.n)
+
+
+class _DraftLMHead(nn.Module):
+    """The drafter's lm_head over a fixed vocabulary subset ``ids`` (sorted, a multiple of 128):
+    logits ``[rows, len(ids)]`` from the checkpoint's own NVFP4 lm_head rows; the spec worker maps
+    index ``i`` to target id ``ids[i]`` (its ``d2t``). Draft-only: not a submodule of the target."""
+
+    def __init__(self, core, ids: torch.Tensor) -> None:
+        super().__init__()
+        w = core.w
+        packed = w["lm_w"].data.view(torch.uint8)
+        sf = w["lm_sf"].data.view(torch.uint8).reshape(packed.shape[0], -1)
+        values = _recipes.Nvfp4Values(
+            packed[ids].contiguous(), sf[ids].contiguous(), w["lm_ws2"].data.float().reshape(())
+        )
+        self._proj = _Nvfp4Proj(values)
+        self.num_embeddings = self.vocab_size_padded = int(ids.numel())
+        self.gather_output = True
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        return self._proj(hidden_states)
+
+
+def _draft_vocab_ids(spec: str | None, vocab: int, device) -> torch.Tensor | None:
+    """The drafter's subset (`_DRAFT_VOCAB_ENV`, `draft_vocab.subset_ids`) as an int64 device tensor,
+    or None for the full head."""
+    ids = _draft_vocab.subset_ids(spec, vocab)
+    return None if ids is None else torch.tensor(ids, dtype=torch.int64, device=device)
+
+
 class _LMHead(nn.Module):
     """The checkpoint's NVFP4 lm_head: W4A16 Marlin (bf16 logits) below
     `_LM_HEAD_W4A4_MIN_ROWS` read rows, the checkpoint's own W4A4 (FP32 logits) from it."""
@@ -1461,3 +1549,35 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
         # Not the speculative base's: it prepares vocabulary-sharded sampling of a bf16 head.
         DecoderModelForCausalLM.post_load_weights(self)
         self.model.post_load_weights()
+        if self.draft_model is not None and not getattr(self, "_drafter_tuned", False):
+            self._drafter_tuned = True
+            self._tune_drafter()
+
+    def _tune_drafter(self) -> None:
+        """The draft-chain reductions (`_DRAFT_VOCAB_ENV` on by default, `_DRAFT_NVFP4_ENV` opt-in), built
+        after the core's weight copies and before warmup captures the decode graphs."""
+        core = self.model
+        device = core.w["embed"].device
+        spec = os.environ.get(_DRAFT_VOCAB_ENV)
+        ids = _draft_vocab_ids(spec, core.vocab, device)
+        if ids is not None:
+            self.draft_model.lm_head = _DraftLMHead(core, ids)
+            self.spec_worker._d2t = ids - torch.arange(ids.numel(), dtype=ids.dtype, device=device)
+            logger.info(
+                f"qwen3_5 target: draft lm_head over {ids.numel()} of {core.vocab} tokens "
+                f"({spec or 'bundled draft_vocab.py'})"
+            )
+        if os.environ.get(_DRAFT_NVFP4_ENV, "0") == "1":
+            n = 0
+            for layer in self.draft_model.mtp_layers:
+                for _, mod in layer.named_modules():
+                    if (
+                        isinstance(mod, Linear)
+                        and getattr(mod, "weight", None) is not None
+                        and mod.weight.dtype == torch.bfloat16
+                        and mod.weight.dim() == 2
+                        and getattr(mod, "bias", None) is None
+                    ):
+                        mod.forward = _Nvfp4Proj(_bf16_to_nvfp4_values(mod.weight.data))
+                        n += 1
+            logger.info(f"qwen3_5 target: {n} MTP-layer linears on NVFP4 decode copies")
