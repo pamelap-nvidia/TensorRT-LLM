@@ -607,8 +607,8 @@ def _project(core, tag: str, i: int, x: torch.Tensor, rows: int) -> torch.Tensor
     """One FP8-checkpoint projection over bf16 `x`, routed by the step's `rows`."""
     route = _PROJECTION_ROWS[tag]
     copies = core.copies
-    if rows <= route.gemv:
-        g = copies[f"l{i}_{tag}_gv"]
+    g = copies.get(f"l{i}_{tag}_gv")  # absent under speculation (`weights.derive`)
+    if rows <= route.gemv and g is not None:
         return nvfp4_w4a16_gemv(x, g.weight, g.weight_sf, g.global_scale)
     if rows <= route.marlin:
         return _marlin(copies[f"l{i}_{tag}_mw"], x, rows)
@@ -1235,7 +1235,7 @@ class DecodeTarget:
         conv, ssm = bound.conv[i], bound.ssm[i]
         p = self._p
         # The fused conv step is single-token: a verify step runs the conv per token.
-        conv_fused = p == 1 and rows <= _GDN_CONV_FUSED_MAX_ROWS
+        conv_fused = p == 1 and rows <= _GDN_CONV_FUSED_MAX_ROWS and f"l{i}_qkvz_gv" in core.copies
         if conv_fused:
             g = core.copies[f"l{i}_qkvz_gv"]
 

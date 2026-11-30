@@ -549,16 +549,21 @@ class Qwen3827BTp1Weights:
         Stored in `core.copies` (built after materialization, so they take device storage
         directly). Per FP8 projection: `<tag>_mw` (Marlin W4A16), `<tag>_gv`
         (CUDA-core GEMV layout of the same NVFP4 values) and `<tag>_a4` (W4A4 copy).
+        Under speculation every decode step verifies at least 1 + draft_len rows per
+        request, above the GEMV's few rows, so the GEMV copies (~4 GB) are not built and
+        any smaller step runs Marlin.
         """
         d = self.dims(core)
         w = core.w
         derived: dict[str, Any] = {}
+        gemv_copies = getattr(core, "spec_config", None) is None
 
         def fp8_copies(tag: str, i: int) -> None:
             weight, ws, inp = w[f"l{i}_{tag}_w"], w[f"l{i}_{tag}_ws"], w[f"l{i}_{tag}_is"]
             values = recipes.fp8_to_nvfp4_values(weight.data, ws.data)
             derived[f"l{i}_{tag}_mw"] = recipes.marlin_pack(values)
-            derived[f"l{i}_{tag}_gv"] = recipes.gemv_layout(values)
+            if gemv_copies:
+                derived[f"l{i}_{tag}_gv"] = recipes.gemv_layout(values)
             derived[f"l{i}_{tag}_a4"] = recipes.fp8_to_nvfp4_w4a4(weight.data, ws.data, inp.data)
 
         for i in _gdn_layers(d):
