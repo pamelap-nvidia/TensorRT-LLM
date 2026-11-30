@@ -152,6 +152,10 @@ def _gdn_replay_kernel(
     ab_save,
     s_pool_0,
     pool_dim0,
+    s_layer_pool,
+    s_layer_k,
+    s_layer_v,
+    s_layer_ab,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -161,6 +165,14 @@ def _gdn_replay_kernel(
 ):
     NV: tl.constexpr = V // BV
     pid = tl.program_id(0)
+    # Program axis 1 walks stacked layers (`gdn_replay_layers`); one layer has stride 0.
+    i_l = tl.program_id(1).to(tl.int64)
+    pool += i_l * s_layer_pool
+    k_save += i_l * s_layer_k
+    v_save += i_l * s_layer_v
+    ab_save += i_l * s_layer_ab
+    A_log += i_l * HV
+    dt_bias += i_l * HV
     i_nh = pid // NV
     i_v = pid % NV
     i_n = (i_nh // HV).to(tl.int64)
@@ -197,13 +209,17 @@ def _gdn_replay_kernel(
     tl.store(p_s + o_v, s, mask=act)
 
 
-def replay_buffers(max_batch: int, p: int, h: int, hv: int, kd: int, vd: int, device) -> tuple:
-    """Per-layer saved-input buffers: k ``[max_batch * p, H * K]``, v ``[.., HV * V]``, a|b ``[.., 2 * HV]`` (bf16)."""
+def replay_buffers(
+    max_batch: int, p: int, h: int, hv: int, kd: int, vd: int, device, layers: int | None = None
+) -> tuple:
+    """Saved-input buffers: k ``[max_batch * p, H * K]``, v ``[.., HV * V]``, a|b ``[.., 2 * HV]`` (bf16);
+    with ``layers``, each stacked over a leading layer axis (index it for one layer's buffers)."""
     rows = max_batch * p
+    lead = () if layers is None else (layers,)
     return (
-        torch.empty(rows, h * kd, dtype=torch.bfloat16, device=device),
-        torch.empty(rows, hv * vd, dtype=torch.bfloat16, device=device),
-        torch.empty(rows, 2 * hv, dtype=torch.bfloat16, device=device),
+        torch.empty(*lead, rows, h * kd, dtype=torch.bfloat16, device=device),
+        torch.empty(*lead, rows, hv * vd, dtype=torch.bfloat16, device=device),
+        torch.empty(*lead, rows, 2 * hv, dtype=torch.bfloat16, device=device),
     )
 
 
@@ -271,6 +287,52 @@ def gdn_replay(A_log, dt_bias, pool, slots, n_acc, saved, n: int, p: int, h: int
             abs_,
             pool.stride(0),
             pool.shape[0],
+            0,
+            0,
+            0,
+            0,
+            H=h,
+            HV=hv,
+            K=kd,
+            V=vd,
+            BV=bv,
+            P=p,
+            num_warps=warps,
+            num_stages=1,
+        )
+
+
+def gdn_replay_layers(
+    A_log, dt_bias, pools, slots, n_acc, saved, n: int, p: int, h: int, kd: int
+) -> None:
+    """`gdn_replay` of every layer in one launch. ``A_log`` / ``dt_bias`` are ``[L, HV]``, ``pools`` a
+    ``[L, slots, ...]`` view whose layers sit at a constant stride, ``saved`` stacked
+    ``replay_buffers(..., layers=L)``."""
+    ks, vs, abs_ = saved
+    layers, hv = A_log.shape
+    assert dt_bias.shape == A_log.shape and A_log.is_contiguous() and dt_bias.is_contiguous()
+    assert pools.shape[0] == layers and ks.shape[0] == layers, (tuple(pools.shape), tuple(ks.shape))
+    assert pools[0, 0].is_contiguous(), "each slot's state must be one contiguous block"
+    vd = vs.shape[2] // hv
+    bv, warps = t1_config(n * hv, vd)
+    with torch.cuda.device(pools.device.index):
+        _gdn_replay_kernel[(n * hv * (vd // bv), layers)](
+            A_log,
+            dt_bias,
+            SOFTPLUS_BETA,
+            SOFTPLUS_THRESHOLD,
+            pools,
+            slots,
+            n_acc,
+            ks,
+            vs,
+            abs_,
+            pools.stride(1),
+            pools.shape[1],
+            pools.stride(0),
+            ks.stride(0),
+            vs.stride(0),
+            abs_.stride(0),
             H=h,
             HV=hv,
             K=kd,

@@ -89,6 +89,7 @@ from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _stack_state_views
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._torch.utils import AuxStreamType
@@ -120,7 +121,7 @@ from .ops.norm.gemma_add_rmsnorm_early_trigger import gemma_add_rmsnorm_early_tr
 from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
 from .ops.quantization import _nvfp4_recipes as _recipes
-from .ops.ssm._gdn_replay import gdn_replay, gdn_verify_save, replay_buffers
+from .ops.ssm._gdn_replay import gdn_replay, gdn_replay_layers, gdn_verify_save, replay_buffers
 from .ops.ssm._gdn_verify import conv_snapshots, gdn_verify
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated_delta_rule_q8
@@ -359,6 +360,7 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
 
         self._bound: _Bound | None = None
         self._binds = 0
+        self._replay_all = None  # (A_log, dt_bias, pools, saved) stacked by GDN layer
         self._prefill: PrefillTarget | None = None
         self._decode: DecodeTarget | None = None
         self._step_begun = False
@@ -483,20 +485,37 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
                 and int_conv[g0].shape[1] >= self.spec_width
             ), (int_conv[g0].dtype, tuple(int_conv[g0].shape), tuple(conv0.shape))
             if getattr(cm, "replays_recurrent_state", False):
-                # The verify saves each token's raw inputs; acceptance replays the accepted ones.
-                max_batch = int_conv[g0].shape[0]
-                saved = {
-                    i: replay_buffers(
-                        max_batch,
-                        self.spec_width,
-                        self.num_k_heads,
-                        self.num_v_heads,
-                        self.head_k_dim,
-                        self.head_v_dim,
-                        ssm0.device,
-                    )
-                    for i in self.gdn_layers
-                }
+                # The verify saves each token's raw inputs; acceptance replays the accepted ones,
+                # every layer in one launch where the manager's pools sit at a constant stride.
+                stacked = replay_buffers(
+                    int_conv[g0].shape[0],
+                    self.spec_width,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                    ssm0.device,
+                    layers=len(self.gdn_layers),
+                )
+                saved = {i: tuple(t[j] for t in stacked) for j, i in enumerate(self.gdn_layers)}
+                pools = _stack_state_views([ssm[i] for i in self.gdn_layers])
+                self._replay_all = None
+                if pools is not None:
+                    with torch.no_grad():
+                        self._replay_all = (
+                            torch.stack(
+                                [self.w[f"l{i}_A_log"] for i in self.gdn_layers]
+                            ).contiguous(),
+                            torch.stack(
+                                [self.w[f"l{i}_dt_bias"] for i in self.gdn_layers]
+                            ).contiguous(),
+                            pools,
+                            stacked,
+                        )
+                logger.info(
+                    f"qwen3_5 target: GDN replay over {len(self.gdn_layers)} layers "
+                    f"{'in one launch' if pools is not None else 'one launch per layer'}"
+                )
                 cm.register_recurrent_replay(self._replay_gdn)
             else:
                 int_ssm = {i: c.intermediate_ssm for i, c in caches.items()}
@@ -517,6 +536,21 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         would promote."""
         n = batch.num_generations
         if n == 0:
+            return
+        if self._replay_all is not None:
+            A_log, dt_bias, pools, stacked = self._replay_all
+            gdn_replay_layers(
+                A_log,
+                dt_bias,
+                pools,
+                batch.destination_state_indices,
+                batch.num_accepted_tokens,
+                stacked,
+                n,
+                self._p,
+                self.num_k_heads,
+                self.head_k_dim,
+            )
             return
         bound = self._bound
         for i in self.gdn_layers:

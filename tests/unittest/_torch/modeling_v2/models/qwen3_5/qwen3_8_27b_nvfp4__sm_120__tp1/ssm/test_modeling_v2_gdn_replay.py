@@ -86,3 +86,33 @@ def test_replay_matches_snapshot_verify(n: int, p: int) -> None:
     for s in range(slots_n):
         if s not in named:
             assert torch.equal(work[s], pool[s]), f"slot {s} was not named but changed"
+
+
+@pytest.mark.parametrize("layout", ["layer_major", "slot_major"])
+def test_stacked_replay_matches_per_layer(layout: str) -> None:
+    """`gdn_replay_layers` (every layer in one launch) against `gdn_replay` per layer, bitwise, for
+    pools stacked layer-major and interleaved slot-major (the layer stride inside a slot)."""
+    gen = torch.Generator().manual_seed(7)
+    layers, n, p = 3, 6, 4
+    slots_n = n + 2
+    per = [_pool(slots_n, gen) for _ in range(layers)]
+    if layout == "layer_major":
+        pools = torch.stack(per)
+    else:
+        pools = torch.stack(per, dim=1).transpose(0, 1)
+    ref = [x.clone() for x in per]
+    slots = torch.randperm(slots_n, generator=gen)[:n].to(torch.int32).cuda()
+    n_acc = torch.tensor([i % (p + 1) for i in range(n)], dtype=torch.int32, device="cuda")
+    saved = replay.replay_buffers(n, p, H, HV, K, V, "cuda", layers=layers)
+    for t in saved:
+        t.copy_(torch.randn(t.shape, generator=gen).to(torch.bfloat16))
+    A_log = (torch.randn(layers, HV, generator=gen) * 0.5).float().cuda()
+    dt_bias = torch.randn(layers, HV, generator=gen).float().cuda()
+    for j in range(layers):
+        replay.gdn_replay(
+            A_log[j], dt_bias[j], ref[j], slots, n_acc, tuple(t[j] for t in saved), n, p, H, K
+        )
+    replay.gdn_replay_layers(A_log, dt_bias, pools, slots, n_acc, saved, n, p, H, K)
+    torch.cuda.synchronize()
+    for j in range(layers):
+        assert torch.equal(pools[j], ref[j]), f"layer {j}"
