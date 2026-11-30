@@ -37,11 +37,13 @@ if(NOT WIN32)
                PROPERTY COMPILE_OPTIONS "-Xcompiler=-Wno-psabi")
 endif()
 
-# The XQA decode kernel (xqa/, compiled ahead of time through xqaDecodeSm120.cu)
-# is built with fast math, as TensorRT-LLM's XQA JIT builds it.
+# The XQA decode kernel (xqa/, compiled ahead of time through xqaDecodeSm120.cu
+# and, for the MTP verify step, xqaSpecDecSm120.cu) is built with fast math, as
+# TensorRT-LLM's XQA JIT builds it.
 set_property(
   SOURCE
     "${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_8_27b_nvfp4__sm_120__tp1/csrc/xqaDecodeSm120.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_8_27b_nvfp4__sm_120__tp1/csrc/xqaSpecDecSm120.cu"
     APPEND
   PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
 

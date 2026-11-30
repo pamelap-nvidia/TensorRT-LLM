@@ -33,7 +33,9 @@ prefill steps.
 engine's KV-cache append, then the target's context FMHA (base-2 softmax, last q-tile KV
 split, and on the final layer of a prefill step the leading q-tiles skipped when only each
 context's last row is read) and its XQA decode kernel (multi-block count capped at one CTA
-wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math).
+wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math). A decode-graph verify
+step runs the XQA kernel built with SPEC_DEC: one CTA holds a request's 1 + draft_len rows of
+one KV head, so its KV is read once per step.
 
 **The final layer of a long prefill step** (eager, at least 2048 rows, some context rows)
 runs its output gate, o_proj, post-attention norm, MLP and final norm only on the rows the
@@ -98,7 +100,11 @@ from . import weights as _weights
 from .cache_manager import Qwen3827BSm120Tp1CacheManager
 from .ops.activation.sigmoid_mul_nvfp4 import sigmoid_mul_nvfp4
 from .ops.activation.silu_mul_nvfp4_permuted import silu_mul_nvfp4_permuted
-from .ops.attention.attention_sm120 import AttentionSm120Buffers, attention_sm120
+from .ops.attention.attention_sm120 import (
+    AttentionSm120Buffers,
+    attention_sm120,
+    attention_sm120_verify,
+)
 from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
 from .ops.gemm.fp8_per_tensor_mm import fp8_per_tensor_mm
@@ -172,6 +178,13 @@ _ROW_SLICE_MIN_ROWS = 2048
 _FMHA_Q_TILE = 64
 #: The shared-prefix (cascade) XQA decode from this batch size.
 _XQA_SHARED_PREFIX_MIN_BATCH = 8
+#: The verify step's attention (DecodeTarget._attention): "specdec", one XQA SPEC_DEC launch
+#: attending each request's p rows together (its KV read once); "copies", the decode kernel over
+#: n * p single-token sequences (its KV read by p CTAs).
+_VERIFY_ATTN = os.environ.get("TRTLLM_Q27_VERIFY_ATTN", "specdec")
+assert _VERIFY_ATTN in ("specdec", "copies"), f"TRTLLM_Q27_VERIFY_ATTN={_VERIFY_ATTN!r}"
+#: ... and the "copies" path's shared-prefix pass (0: never; see DecodeTarget._attention).
+_VERIFY_SHARED_PREFIX_MIN_BATCH = int(os.environ.get("TRTLLM_Q27_VERIFY_CASCADE_MIN_BATCH", "0"))
 
 #: Recurrent-state pool slot id the kernels skip.
 _PAD_SLOT_ID = -1
@@ -448,6 +461,7 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
             # the verify step's attention runs one sequence per (request, draft position)
             max_seqs=(md.max_num_sequences or md.max_num_requests) * self.spec_width,
             device=self.w["embed"].device,
+            spec_width=self.spec_width,
         )
         int_ssm = int_conv = saved = None
         if self.spec_config is not None:
@@ -1172,7 +1186,33 @@ class DecodeTarget:
                 shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
                 **self._attn,
             )
+        elif _VERIFY_ATTN == "specdec":
+            # Verify: the rows' K/V appended as the n * p single-token sequences of `_attn_x`,
+            # then each request's p rows attended together over its own KV and table.
+            ax = self._attn_x
+            attention_sm120_verify(
+                qkv,
+                attn_out,
+                q_seq_len=p,
+                sequence_length_x=ax["sequence_length"],
+                kv_cache_block_offsets_x=ax["kv_cache_block_offsets"],
+                sequence_length=self._attn["sequence_length"],
+                host_past_key_value_lengths=self._attn["host_past_key_value_lengths"],
+                kv_cache_block_offsets=self._attn["kv_cache_block_offsets"],
+                host_kv_cache_pool_pointers=self._attn["host_kv_cache_pool_pointers"],
+                host_kv_cache_pool_mapping=self._attn["host_kv_cache_pool_mapping"],
+                layer_idx=core._bound.pool_idx[i],
+                tokens_per_block=self._attn["tokens_per_block"],
+                max_seq_len=self._attn["max_seq_len"],
+                kv_scale_orig_quant=core.kv_scale_orig_quant,
+                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                buffers=core._bound.attn_buffers,
+                q_scaling=_Q_SCALING,
+            )
         else:
+            # Verify: the p copies of a request share its whole KV, but the cascade pass only
+            # factors the prefix common to every sequence of the batch, i.e. across requests,
+            # which agentic traffic does not have: it would only add a launch. Off for verify.
             attention_sm120(
                 qkv,
                 attn_out,
@@ -1182,7 +1222,7 @@ class DecodeTarget:
                 buffers=core._bound.attn_buffers,
                 q_scaling=_Q_SCALING,
                 skip_leading_q_tiles=False,
-                shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
+                shared_prefix_min_batch=_VERIFY_SHARED_PREFIX_MIN_BATCH,
                 **self._attn_x,
             )
         return _attention_out(core, L, attn_out, gate, rows)

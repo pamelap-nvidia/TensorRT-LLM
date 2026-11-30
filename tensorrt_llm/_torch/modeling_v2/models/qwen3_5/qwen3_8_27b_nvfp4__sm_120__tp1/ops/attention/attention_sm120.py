@@ -14,6 +14,11 @@ q/k norms applied) and, for one engine step:
   (``csrc/xqa``, compiled ahead of time) with the multi-block count capped at one CTA wave
   and the shared-prefix pass from ``shared_prefix_min_batch`` requests.
 
+``attention_sm120_verify`` is the MTP verify step's: each request's ``p`` draft-chain rows
+appended as single-token sequences, then one XQA launch built with SPEC_DEC
+(``csrc/xqaSpecDecSm120.cu``) that attends a request's ``p`` rows together, so its KV is read
+once per request instead of once per row.
+
 ``AttentionSm120Buffers`` owns the op's workspace and its semaphores (zeroed once, kept for
 the life of the KV cache binding: the decode kernel leaves them at zero).
 """
@@ -27,9 +32,11 @@ from ... import native_ops
 
 class AttentionSm120Buffers:
     """The op's workspace for up to ``max_tokens`` context tokens and ``max_seqs`` sequences
-    per step, and its semaphores."""
+    per step, and its semaphores; with ``spec_width`` > 1 also the verify step's causal masks."""
 
-    def __init__(self, max_tokens: int, max_seqs: int, device: torch.device) -> None:
+    def __init__(
+        self, max_tokens: int, max_seqs: int, device: torch.device, spec_width: int = 1
+    ) -> None:
         self.max_tokens = max_tokens
         self.max_seqs = max_seqs
         self.workspace = torch.empty(
@@ -40,6 +47,13 @@ class AttentionSm120Buffers:
         self.semaphores = torch.zeros(
             native_ops.attention_sm120_semaphore_words(max_seqs), dtype=torch.int32, device=device
         )
+        # attention_sm120_verify's packed causal bits by chain length p <= spec_width,
+        # request-major: row r * p + t attends the chain's tokens 0..t.
+        self.spec_masks = {}
+        for p in range(2, spec_width + 1):
+            t = torch.arange(max_seqs, dtype=torch.int32) % p
+            bits = torch.bitwise_left_shift(torch.ones_like(t), t + 1) - 1
+            self.spec_masks[p] = bits.to(device=device, dtype=torch.int32)
 
 
 def attention_sm120(
@@ -90,4 +104,56 @@ def attention_sm120(
         q_scaling,
         skip_leading_q_tiles,
         shared_prefix_min_batch,
+    )
+
+
+def attention_sm120_verify(
+    qkv: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    q_seq_len: int,
+    sequence_length_x: torch.Tensor,
+    kv_cache_block_offsets_x: torch.Tensor,
+    sequence_length: torch.Tensor,
+    host_past_key_value_lengths: torch.Tensor,
+    kv_cache_block_offsets: torch.Tensor,
+    host_kv_cache_pool_pointers: torch.Tensor,
+    host_kv_cache_pool_mapping: torch.Tensor,
+    layer_idx: int,
+    tokens_per_block: int,
+    max_seq_len: int,
+    kv_scale_orig_quant: torch.Tensor,
+    kv_scale_quant_orig: torch.Tensor,
+    buffers: AttentionSm120Buffers,
+    q_scaling: float,
+) -> None:
+    """The verify step's attention: ``qkv`` holds ``n`` chains of ``q_seq_len`` rows,
+    request-major. Row ``r * p + t``'s K/V is appended at ``sequence_length_x[r * p + t] - 1``
+    through ``kv_cache_block_offsets_x`` (one table row per query row); the attention reads
+    request ``r``'s ``sequence_length[r]`` keys through ``kv_cache_block_offsets`` (one table row
+    per request; ``host_past_key_value_lengths`` is its host copy)."""
+    spec_mask = buffers.spec_masks.get(q_seq_len)
+    assert spec_mask is not None, f"the buffers hold no causal mask for {q_seq_len}-token chains"
+    native_ops.attention_sm120_verify(
+        qkv,
+        output,
+        q_seq_len,
+        sequence_length_x,
+        kv_cache_block_offsets_x,
+        sequence_length,
+        host_past_key_value_lengths,
+        kv_cache_block_offsets,
+        host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping,
+        layer_idx,
+        tokens_per_block,
+        max_seq_len,
+        kv_scale_orig_quant,
+        kv_scale_quant_orig,
+        buffers.workspace,
+        buffers.max_tokens,
+        buffers.max_seqs,
+        buffers.semaphores,
+        spec_mask,
+        q_scaling,
     )

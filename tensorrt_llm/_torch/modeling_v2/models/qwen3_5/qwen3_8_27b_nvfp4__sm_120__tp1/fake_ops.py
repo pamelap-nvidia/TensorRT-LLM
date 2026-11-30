@@ -4,7 +4,7 @@
 
 The cuda-core W4A16 GEMV (plain and with the fused conv1d update), the cuda-core
 W4A4 NVFP4 GEMM for decode rows, the Marlin W4A16 NVFP4 GEMM, the SM120 gate_up
-GEMM with the SwiGLU + NVFP4 epilogue, the attention op, and the test-only entry of the
+GEMM with the SwiGLU + NVFP4 epilogue, the attention ops, and the test-only entry of the
 SM120 e4m3 head-256 context FMHA (csrc/fmha/). The loader imports this module right
 after the target is found in the family library, so a fake for an op the library
 does not define fails the load.
@@ -70,6 +70,12 @@ def _nvfp4_gate_up_swiglu_nvfp4(mat1, mat2, mat1Scale, mat2Scale, alpha, outScal
 
 @torch.library.register_fake(f"{_NS}::attention_sm120")
 def _attention_sm120(qkv, output, *args):
+    # Writes output in place.
+    return None
+
+
+@torch.library.register_fake(f"{_NS}::attention_sm120_verify")
+def _attention_sm120_verify(qkv, output, *args):
     # Writes output in place.
     return None
 

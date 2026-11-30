@@ -27,6 +27,7 @@
 
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/contextFmhaSm120Run.h"
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/xqaDecodeSm120.h"
+#include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/xqaSpecDecSm120.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/gptKernels.h"
@@ -146,6 +147,41 @@ void setNoRope(P& p)
     p.position_embedding_type = tk::PositionEmbeddingType::kLEARNED_ABSOLUTE;
     p.rotary_vision_start = -1;
     p.rotary_vision_length = -1;
+}
+
+// Generation rows, one token per sequence: each token's K/V appended to the FP8 cache at its sequence's last position
+// (cacheSeqLens[i] - 1) and its Q copied to genQ ([batch][24][256] BF16) -- TensorRT-LLM's exported generation-phase
+// QKV preprocessing.
+void appendGenerationKv(__nv_bfloat16* qkvGen, __nv_bfloat16* genQ, tk::KVBlockArray const& kv, int const* cacheSeqLens,
+    int batch, int maxKv, float const* kvScaleOrigQuant, int window, int sms, int2* tokensInfo, cudaStream_t stream)
+{
+    tk::QKVPreprocessingParams<__nv_bfloat16, tk::KVBlockArray> pre;
+    pre.qkv_input = qkvGen;
+    pre.quantized_qkv_output = nullptr;
+    pre.q_output = genQ;
+    pre.kv_cache_buffer = kv;
+    pre.tokens_info = tokensInfo; // unused in the generation kernel
+    pre.seq_lens = nullptr;
+    pre.cache_seq_lens = cacheSeqLens;
+    pre.cu_seq_lens = nullptr;
+    pre.qkv_scale_orig_quant = kvScaleOrigQuant;
+    pre.batch_size = batch;
+    pre.max_input_seq_len = 1;
+    pre.max_kv_seq_len = maxKv;
+    pre.cyclic_kv_cache_len = window;
+    pre.token_num = batch;
+    pre.remove_padding = true;
+    pre.head_num = kQHeads;
+    pre.kv_head_num = kKvHeads;
+    pre.qheads_per_kv_head = kQHeads / kKvHeads;
+    pre.size_per_head = kHeadSize;
+    pre.cache_type = tk::KvCacheDataType::FP8;
+    pre.separate_q_kv_output = true;
+    pre.quantized_fp8_output = false;
+    pre.generation_phase = true;
+    pre.multi_processor_count = sms;
+    setNoRope(pre);
+    tk::invokeQKVPreprocessing(pre, stream);
 }
 
 } // namespace
@@ -339,33 +375,8 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
         auto* const genQ = reinterpret_cast<__nv_bfloat16*>(base + ws.genQ);
         int const* genSeqLens = seqLens + num_contexts;
 
-        tk::QKVPreprocessingParams<__nv_bfloat16, tk::KVBlockArray> pre;
-        pre.qkv_input = qkvPtr + num_ctx_tokens * kQkvWidth;
-        pre.quantized_qkv_output = nullptr;
-        pre.q_output = genQ;
-        pre.kv_cache_buffer = kv;
-        pre.tokens_info = reinterpret_cast<int2*>(base + ws.tokensInfo); // unused in the generation kernel
-        pre.seq_lens = nullptr;
-        pre.cache_seq_lens = genSeqLens;
-        pre.cu_seq_lens = nullptr;
-        pre.qkv_scale_orig_quant = kvScaleOrigQuant;
-        pre.batch_size = batch;
-        pre.max_input_seq_len = 1;
-        pre.max_kv_seq_len = maxKv;
-        pre.cyclic_kv_cache_len = window;
-        pre.token_num = batch;
-        pre.remove_padding = true;
-        pre.head_num = kQHeads;
-        pre.kv_head_num = kKvHeads;
-        pre.qheads_per_kv_head = kQHeads / kKvHeads;
-        pre.size_per_head = kHeadSize;
-        pre.cache_type = tk::KvCacheDataType::FP8;
-        pre.separate_q_kv_output = true;
-        pre.quantized_fp8_output = false;
-        pre.generation_phase = true;
-        pre.multi_processor_count = sms;
-        setNoRope(pre);
-        tk::invokeQKVPreprocessing(pre, stream);
+        appendGenerationKv(qkvPtr + num_ctx_tokens * kQkvWidth, genQ, kv, genSeqLens, batch, maxKv, kvScaleOrigQuant,
+            window, sms, reinterpret_cast<int2*>(base + ws.tokensInfo), stream);
 
         kernels::XqaSm120DecodeArgs x{};
         x.output = outPtr + num_ctx_tokens * kQWidth;
@@ -389,6 +400,91 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
     }
 }
 
+// The MTP verify step: `q_seq_len` query rows per request (request-major), the request's draft chain. Their K/V are
+// appended as `tokens` single-token sequences (row r * p + t with KV length sequence_length_x[r * p + t], tables
+// kv_cache_block_offsets_x); then one spec-dec XQA launch attends each request's p rows together over its whole KV
+// (length sequence_length[r], table kv_cache_block_offsets), the causal pattern among the new tokens from spec_mask
+// ([tokens] packed bits, row r * p + t = (1 << (t + 1)) - 1). Each KV page is read once per request, not once per row.
+void attention_sm120_verify(Tensor const& qkv, Tensor& output, int64_t q_seq_len, Tensor const& sequence_length_x,
+    Tensor const& kv_cache_block_offsets_x, Tensor const& sequence_length, Tensor const& host_past_key_value_lengths,
+    Tensor const& kv_cache_block_offsets, Tensor const& host_kv_cache_pool_pointers,
+    Tensor const& host_kv_cache_pool_mapping, int64_t layer_idx, int64_t tokens_per_block, int64_t max_seq_len,
+    Tensor const& kv_scale_orig_quant, Tensor const& kv_scale_quant_orig, Tensor& workspace,
+    int64_t workspace_max_tokens, int64_t workspace_max_seqs, Tensor& semaphores, Tensor const& spec_mask,
+    double q_scaling)
+{
+    CHECK_TH_CUDA(qkv);
+    CHECK_TH_CUDA(output);
+    TORCH_CHECK(qkv.dim() == 2 && qkv.size(1) == kQkvWidth && qkv.scalar_type() == at::ScalarType::BFloat16
+            && qkv.is_contiguous(),
+        "qkv must be a contiguous [tokens, 8192] BF16 tensor");
+    TORCH_CHECK(output.dim() == 2 && output.size(0) == qkv.size(0) && output.size(1) == kQWidth
+            && output.scalar_type() == at::ScalarType::BFloat16 && output.is_contiguous(),
+        "output must be a contiguous [tokens, 6144] BF16 tensor");
+    TORCH_CHECK(tokens_per_block == kernels::kXqaSm120TokensPerPage, "the target's XQA kernel is built for ",
+        kernels::kXqaSm120TokensPerPage, " tokens per KV page, got ", tokens_per_block);
+    TORCH_CHECK(host_past_key_value_lengths.device().is_cpu() && host_kv_cache_pool_pointers.device().is_cpu()
+            && host_kv_cache_pool_mapping.device().is_cpu(),
+        "host_* tensors must be on the host");
+    int64_t const tokens = qkv.size(0);
+    TORCH_CHECK(q_seq_len >= 1 && q_seq_len <= kernels::kXqaSm120SpecDecMaxQSeqLen && tokens % q_seq_len == 0,
+        "attention_sm120_verify: ", tokens, " rows are not whole chains of q_seq_len ", q_seq_len, " (at most ",
+        kernels::kXqaSm120SpecDecMaxQSeqLen, ")");
+    int64_t const n = tokens / q_seq_len;
+    TORCH_CHECK(sequence_length_x.is_cuda() && sequence_length_x.scalar_type() == at::ScalarType::Int
+            && sequence_length_x.numel() >= tokens && sequence_length.is_cuda()
+            && sequence_length.scalar_type() == at::ScalarType::Int && sequence_length.numel() >= n
+            && host_past_key_value_lengths.numel() >= n,
+        "attention_sm120_verify: KV lengths must cover every row and request (int32)");
+    TORCH_CHECK(spec_mask.is_cuda() && spec_mask.scalar_type() == at::ScalarType::Int && spec_mask.numel() >= tokens,
+        "attention_sm120_verify: spec_mask must hold one int32 word per row");
+    TORCH_CHECK(tokens <= workspace_max_seqs, "attention_sm120_verify: the step exceeds the workspace's sizing");
+    WorkspaceLayout const ws(workspace_max_tokens, workspace_max_seqs);
+    TORCH_CHECK(workspace.is_cuda() && static_cast<size_t>(workspace.numel() * workspace.element_size()) >= ws.total,
+        "attention_sm120_verify: workspace is smaller than attention_sm120_workspace_bytes");
+    TORCH_CHECK(semaphores.is_cuda() && semaphores.scalar_type() == at::ScalarType::Int
+            && semaphores.numel() >= attention_sm120_semaphore_words(workspace_max_seqs),
+        "attention_sm120_verify: semaphores is smaller than attention_sm120_semaphore_words");
+
+    at::cuda::OptionalCUDAGuard const deviceGuard(device_of(qkv));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(qkv.get_device());
+    int const sms = multiProcessorCount(qkv.get_device());
+    auto* const base = static_cast<char*>(workspace.data_ptr());
+    auto* const genQ = reinterpret_cast<__nv_bfloat16*>(base + ws.genQ);
+    int const tpb = static_cast<int>(tokens_per_block);
+    int const window = static_cast<int>(max_seq_len);
+    int const maxKv = hostMax(host_past_key_value_lengths, 0, n);
+
+    tk::KVBlockArray const kvx = kvCacheView(kv_cache_block_offsets_x, host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping, layer_idx, 0, static_cast<int>(tokens), tpb, window);
+    appendGenerationKv(static_cast<__nv_bfloat16*>(const_cast<void*>(qkv.data_ptr())), genQ, kvx,
+        sequence_length_x.data_ptr<int32_t>(), static_cast<int>(tokens), maxKv, kv_scale_orig_quant.data_ptr<float>(),
+        window, sms, reinterpret_cast<int2*>(base + ws.tokensInfo), stream);
+
+    tk::KVBlockArray const kv = kvCacheView(kv_cache_block_offsets, host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping, layer_idx, 0, static_cast<int>(n), tpb, window);
+    kernels::XqaSm120SpecDecArgs x{};
+    x.output = output.data_ptr();
+    x.q = genQ;
+    x.kvPool = kv.mPrimaryPoolPtr;
+    x.kvPageList = reinterpret_cast<int32_t const*>(kv.data);
+    x.seqLens = reinterpret_cast<uint32_t const*>(sequence_length.data_ptr<int32_t>());
+    x.mask = reinterpret_cast<uint32_t const*>(spec_mask.data_ptr<int32_t>());
+    x.maxNbPagesPerSeq = static_cast<uint32_t>(kv.mMaxBlocksPerSeq);
+    x.batch = static_cast<uint32_t>(n);
+    x.qSeqLen = static_cast<uint32_t>(q_seq_len);
+    x.slidingWindowSize = static_cast<uint32_t>(window);
+    x.qScale = static_cast<float>(q_scaling);
+    x.kvCacheScale = kv_scale_quant_orig.data_ptr<float>();
+    x.semaphores = reinterpret_cast<uint32_t*>(semaphores.data_ptr<int32_t>());
+    x.scratch = base + ws.xqaScratch;
+    // One CTA wave over (sub-sequence, KV head, request), whatever the length: a decode CUDA graph freezes the
+    // launch, and sub-sequences past a short KV find no tile and merge as empty.
+    x.multiBlock = std::max(1, sms / static_cast<int>(n * kernels::kXqaSm120KvHeads));
+    x.enablePdl = tensorrt_llm::common::getEnvEnablePDL();
+    kernels::xqaSm120SpecDec(x, stream);
+}
+
 TRTLLM_MV2_NAMESPACE_END
 
 TRTLLM_MV2_LIBRARY_FRAGMENT(m)
@@ -402,6 +498,13 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         " int layer_idx, int tokens_per_block, int max_seq_len, Tensor kv_scale_orig_quant,"
         " Tensor kv_scale_quant_orig, Tensor(b!) workspace, int workspace_max_tokens, int workspace_max_seqs,"
         " Tensor(c!) semaphores, float q_scaling, bool skip_leading_q_tiles, int shared_prefix_min_batch) -> ()");
+    m.def(
+        "attention_sm120_verify(Tensor qkv, Tensor(a!) output, int q_seq_len, Tensor sequence_length_x,"
+        " Tensor kv_cache_block_offsets_x, Tensor sequence_length, Tensor host_past_key_value_lengths,"
+        " Tensor kv_cache_block_offsets, Tensor host_kv_cache_pool_pointers, Tensor host_kv_cache_pool_mapping,"
+        " int layer_idx, int tokens_per_block, int max_seq_len, Tensor kv_scale_orig_quant,"
+        " Tensor kv_scale_quant_orig, Tensor(b!) workspace, int workspace_max_tokens, int workspace_max_seqs,"
+        " Tensor(c!) semaphores, Tensor spec_mask, float q_scaling) -> ()");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
@@ -413,4 +516,5 @@ TRTLLM_MV2_LIBRARY_IMPL(CompositeExplicitAutograd, m)
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("attention_sm120", &TRTLLM_MV2_NS::attention_sm120);
+    m.impl("attention_sm120_verify", &TRTLLM_MV2_NS::attention_sm120_verify);
 }
