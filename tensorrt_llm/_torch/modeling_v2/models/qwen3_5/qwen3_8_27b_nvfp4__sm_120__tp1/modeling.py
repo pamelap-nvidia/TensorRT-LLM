@@ -435,7 +435,8 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         assert not md.is_cross, "cross attention is not implemented"
         attn_buffers = AttentionSm120Buffers(
             max_tokens=md.max_num_tokens,
-            max_seqs=md.max_num_sequences or md.max_num_requests,
+            # the verify step's attention runs one sequence per (request, draft position)
+            max_seqs=(md.max_num_sequences or md.max_num_requests) * self.spec_width,
             device=self.w["embed"].device,
         )
         int_ssm = int_conv = None
@@ -1066,6 +1067,13 @@ class DecodeTarget:
         # The verify rows' attention: `p` single-token steps, the t-th one as if only the first
         # t + 1 of the request's tokens existed (host lengths here, device lengths per forward).
         self._host_kv = [self._attn["host_past_key_value_lengths"] - (p - 1 - t) for t in range(p)]
+        if p > 1:
+            # One attention launch over `n * p` single-token sequences (request-major): sequence
+            # (r, t) is request r's t-th verify token with the lengths above, all `p` copies of
+            # a request reading the same KV blocks.
+            self._host_kv_x = torch.stack(self._host_kv, 1).reshape(-1)
+            hcl = self._attn["host_context_lengths"]
+            self._host_cl_x = hcl.repeat_interleave(p)
 
     rows_selected = False
 
@@ -1103,27 +1111,18 @@ class DecodeTarget:
                 **self._attn,
             )
         else:
-            n = rows // p
-            base = torch.arange(n, device=x.device) * p
-            for t in range(p):
-                idx = base + t
-                args = dict(self._attn)
-                args["sequence_length"] = self._seq_t[t]
-                args["host_past_key_value_lengths"] = self._host_kv[t]
-                out_t = torch.empty([n, core.q_width], dtype=x.dtype, device=x.device)
-                attention_sm120(
-                    qkv.index_select(0, idx),
-                    out_t,
-                    layer_idx=core._bound.pool_idx[i],
-                    kv_scale_orig_quant=core.kv_scale_orig_quant,
-                    kv_scale_quant_orig=core.kv_scale_quant_orig,
-                    buffers=core._bound.attn_buffers,
-                    q_scaling=_Q_SCALING,
-                    skip_leading_q_tiles=False,
-                    shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
-                    **args,
-                )
-                attn_out.index_copy_(0, idx, out_t)
+            attention_sm120(
+                qkv,
+                attn_out,
+                layer_idx=core._bound.pool_idx[i],
+                kv_scale_orig_quant=core.kv_scale_orig_quant,
+                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                buffers=core._bound.attn_buffers,
+                q_scaling=_Q_SCALING,
+                skip_leading_q_tiles=False,
+                shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
+                **self._attn_x,
+            )
         return _attention_out(core, L, attn_out, gate, rows)
 
     def _gdn(self, L: _Layer, x, slots, rows: int):
@@ -1203,6 +1202,16 @@ class DecodeTarget:
         if p > 1:
             seq = self._attn["sequence_length"]
             self._seq_t = [seq - (p - 1 - t) for t in range(p)]
+            n = rows // p
+            ax = dict(self._attn)
+            ax["sequence_length"] = torch.stack(self._seq_t, 1)[:n].reshape(-1)
+            ax["host_past_key_value_lengths"] = self._host_kv_x
+            ax["context_lengths"] = self._attn["context_lengths"][:n].repeat_interleave(p)
+            ax["host_context_lengths"] = self._host_cl_x
+            ax["kv_cache_block_offsets"] = self._attn["kv_cache_block_offsets"][
+                :, :n
+            ].repeat_interleave(p, dim=1)
+            self._attn_x = ax
         h = (
             inputs_embeds
             if inputs_embeds is not None
