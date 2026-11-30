@@ -114,6 +114,7 @@ from .ops.norm.gemma_add_rmsnorm_early_trigger import gemma_add_rmsnorm_early_tr
 from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
 from .ops.quantization import _nvfp4_recipes as _recipes
+from .ops.ssm._gdn_replay import gdn_replay, gdn_verify_save, replay_buffers
 from .ops.ssm._gdn_verify import conv_snapshots, gdn_verify
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated_delta_rule_q8
@@ -234,6 +235,9 @@ class _Bound(NamedTuple):
     # `update_mamba_states` promotes the accepted one.
     int_ssm: dict | None = None
     int_conv: dict | None = None
+    # ... or, when the manager replays (`GDNConvSnapshotState`), the verify tokens' saved raw
+    # inputs by GDN layer (`replay_buffers`) that `_replay_gdn` folds into the pool at acceptance.
+    saved: dict | None = None
 
 
 class _Layer(NamedTuple):
@@ -445,7 +449,7 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
             max_seqs=(md.max_num_sequences or md.max_num_requests) * self.spec_width,
             device=self.w["embed"].device,
         )
-        int_ssm = int_conv = None
+        int_ssm = int_conv = saved = None
         if self.spec_config is not None:
             for name in ("is_speculative", "mamba_layer_cache"):
                 assert hasattr(cm, name), f"{type(cm).__name__} has no {name}"
@@ -453,24 +457,67 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
                 f"{type(cm).__name__} allocated no per-step recurrent buffers for speculation"
             )
             caches = {i: cm.mamba_layer_cache(i) for i in self.gdn_layers}
-            int_ssm = {i: c.intermediate_ssm for i, c in caches.items()}
             int_conv = {i: c.intermediate_conv_window for i, c in caches.items()}
             g0 = self.gdn_layers[0]
-            assert int_ssm[g0] is not None and int_conv[g0] is not None, (
+            assert int_conv[g0] is not None, (
                 "the cache manager runs the cached-replay verify path; this target writes per-step "
                 "snapshots: start the server with TRTLLM_USE_GDN_REPLAY=0"
             )
-            assert (
-                int_ssm[g0].dtype == ssm0.dtype
-                and tuple(int_ssm[g0].shape[2:]) == tuple(ssm0.shape[1:])
-                and int_ssm[g0].shape[1] >= self.spec_width
-            ), (int_ssm[g0].dtype, tuple(int_ssm[g0].shape), tuple(ssm0.shape))
             assert (
                 int_conv[g0].dtype == conv0.dtype
                 and tuple(int_conv[g0].shape[2:]) == tuple(conv0.shape[1:])
                 and int_conv[g0].shape[1] >= self.spec_width
             ), (int_conv[g0].dtype, tuple(int_conv[g0].shape), tuple(conv0.shape))
-        self._bound = _Bound(cm, pool_idx, conv, ssm, attn_buffers, int_ssm, int_conv)
+            if getattr(cm, "replays_recurrent_state", False):
+                # The verify saves each token's raw inputs; acceptance replays the accepted ones.
+                max_batch = int_conv[g0].shape[0]
+                saved = {
+                    i: replay_buffers(
+                        max_batch,
+                        self.spec_width,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.head_k_dim,
+                        self.head_v_dim,
+                        ssm0.device,
+                    )
+                    for i in self.gdn_layers
+                }
+                cm.register_recurrent_replay(self._replay_gdn)
+            else:
+                int_ssm = {i: c.intermediate_ssm for i, c in caches.items()}
+                assert int_ssm[g0] is not None, (
+                    f"{type(cm).__name__} keeps neither per-step recurrent snapshots nor a replay"
+                )
+                assert (
+                    int_ssm[g0].dtype == ssm0.dtype
+                    and tuple(int_ssm[g0].shape[2:]) == tuple(ssm0.shape[1:])
+                    and int_ssm[g0].shape[1] >= self.spec_width
+                ), (int_ssm[g0].dtype, tuple(int_ssm[g0].shape), tuple(ssm0.shape))
+        self._bound = _Bound(cm, pool_idx, conv, ssm, attn_buffers, int_ssm, int_conv, saved)
+
+    def _replay_gdn(self, batch) -> None:
+        """The recurrent half of `update_mamba_states` (`GDNConvSnapshotState.update`): fold
+        each generation request's first `batch.num_accepted_tokens` verify tokens, saved by
+        this step's `_verify_gdn`, into its pool slot. Bitwise the snapshot the stock state
+        would promote."""
+        n = batch.num_generations
+        if n == 0:
+            return
+        bound = self._bound
+        for i in self.gdn_layers:
+            gdn_replay(
+                self.w[f"l{i}_A_log"],
+                self.w[f"l{i}_dt_bias"],
+                bound.ssm[i],
+                batch.destination_state_indices,
+                batch.num_accepted_tokens,
+                bound.saved[i],
+                n,
+                self._p,
+                self.num_k_heads,
+                self.head_k_dim,
+            )
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
@@ -754,14 +801,16 @@ def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.T
     """One GDN layer over `n` generation requests of `p` rows each (request-major). The conv
     advances through the `p` tokens in `p` launches (in place on the rows, as a decode step);
     the recurrence is one launch that carries each request's state through all `p` tokens and
-    stores the state after every token to the manager's per-step buffers (the conv's
-    snapshots are taken first, from the window before the step), so `update_mamba_states`
-    can promote the state after any accepted token. The state pool itself is not written.
-    Returns the recurrence output `[n * p, HV, V]`."""
+    either saves every token's raw inputs (a replaying manager: `_replay_gdn` re-applies the
+    accepted ones at acceptance) or stores the state after every token to the manager's
+    per-step buffers (the conv's snapshots are taken first, from the window before the step),
+    so `update_mamba_states` can commit the state after any accepted token. The state pool
+    itself is not written. Returns the recurrence output `[n * p, HV, V]`."""
     w = core.w
     bound = core._bound
     conv, ssm = bound.conv[i], bound.ssm[i]
-    int_conv, int_ssm = bound.int_conv[i], bound.int_ssm[i]
+    int_conv = bound.int_conv[i]
+    int_ssm = bound.int_ssm[i] if bound.int_ssm is not None else None
     o = torch.empty(
         [n * p, core.num_v_heads, core.head_v_dim], dtype=mixed_qkv.dtype, device=mixed_qkv.device
     )
@@ -772,7 +821,14 @@ def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.T
             rows[:, t], conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
         )
     q, k, v = _qkv_views(core, mixed_qkv)
-    gdn_verify(q, k, v, a, b, w[f"l{i}_A_log"], w[f"l{i}_dt_bias"], ssm, slots, int_ssm, o, n, p)
+    if bound.saved is not None:
+        gdn_verify_save(
+            q, k, v, a, b, w[f"l{i}_A_log"], w[f"l{i}_dt_bias"], ssm, slots, bound.saved[i], o, n, p
+        )
+    else:
+        gdn_verify(
+            q, k, v, a, b, w[f"l{i}_A_log"], w[f"l{i}_dt_bias"], ssm, slots, int_ssm, o, n, p
+        )
     return o
 
 
