@@ -29,9 +29,12 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 namespace kernels
 {
 
-// The prompt (context) attention of the 16 attention layers: the target's SM120 e4m3 head-256 causal paged-KV flash
-// kernel (csrc/fmha) over FP8 Q and the paged FP8 KV cache (cached prefix + this chunk), BF16 output. 1 to 3 sequences
-// run their last 64-row q-tile split along KV when that saves a whole wave.
+// The prompt (context) attention of the 16 attention layers over FP8 Q and the paged FP8 KV cache (cached prefix + this
+// chunk), BF16 output: the TMA kernel (csrc/fmha/contextFmhaSm120Tma.cu; 128-row q-tiles, one CTA per SM, the last
+// partial wave of one long-prefix sequence split along KV) when allowTma is set, TRTLLM_Q27_CTX_FMHA is not "v2" and
+// the caller reads every row; otherwise the fmha_v2-derived kernel (csrc/fmha/contextFmhaSm120.cu), where 1 to 3
+// sequences run their last 64-row q-tile split along KV when that saves a whole wave (and skipLeadingQTiles leaves
+// the earlier q-tiles unwritten).
 struct ContextFmhaSm120Args
 {
     void const* qFp8;           // [tokens][24][256] e4m3
@@ -49,6 +52,9 @@ struct ContextFmhaSm120Args
     void* splitWorkspace;         // contextFmhaSm120SplitWorkspaceBytes() bytes, or nullptr: never split
     bool skipLeadingQTiles;       // with the split, leave the rows before each sequence's last q-tile unwritten
     int multiProcessorCount;
+    int64_t qTokens;              // rows of qFp8 (the TMA kernel's bound)
+    int hostKvLen;                // batch == 1: the sequence's full KV length (the TMA kernel's tail split); else -1
+    bool allowTma;                // the TMA kernel may run (see above)
 };
 
 size_t contextFmhaSm120SplitWorkspaceBytes();

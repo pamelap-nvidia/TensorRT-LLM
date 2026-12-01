@@ -21,6 +21,7 @@
 // head size 256, causal) against a reference.
 
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/contextFmhaSm120Run.h"
+#include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/fmha/contextFmhaSm120Tma.h"
 #include "tensorrt_llm/kernels/kvCacheUtils.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 #include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
@@ -133,7 +134,80 @@ Tensor context_fmha_sm120_test(Tensor const& q, Tensor const& kv_pool, Tensor co
     fmha.splitWorkspace = split ? splitWorkspace.data_ptr() : nullptr;
     fmha.skipLeadingQTiles = skip_leading;
     fmha.multiProcessorCount = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+    fmha.qTokens = t;
+    fmha.hostKvLen = -1;
+    fmha.allowTma = false; // this op tests the fmha_v2-derived kernel
     kernels::runContextFmhaSm120(fmha, stream);
+    return out;
+}
+
+// The TMA kernel (contextFmhaSm120Tma.cu) on the same inputs as context_fmha_sm120_test. split: pass the split
+// workspace (one long-prefix sequence may run its last partial wave as KV pieces + a merge). Returns [T, 24, 256] BF16
+// preset to NaN.
+Tensor context_fmha_sm120_tma_test(Tensor const& q, Tensor const& kv_pool, Tensor const& block_offsets,
+    Tensor const& cu_q_seqlens, Tensor const& cu_kv_seqlens, int64_t max_q_len, double bmm1_scale, double bmm2_scale,
+    bool split)
+{
+    CHECK_TH_CUDA(q);
+    CHECK_TH_CUDA(kv_pool);
+    CHECK_TH_CUDA(block_offsets);
+    TORCH_CHECK(q.dim() == 3 && q.size(1) == kNumHeads && q.size(2) == kHeadSize && isFp8Bytes(q) && q.is_contiguous(),
+        "q must be a contiguous [T, 24, 256] e4m3 tensor, got ", q.sizes());
+    TORCH_CHECK(kv_pool.dim() == 4 && kv_pool.size(1) == kNumKvHeads && kv_pool.size(2) == 32
+            && kv_pool.size(3) == kHeadSize && isFp8Bytes(kv_pool) && kv_pool.is_contiguous(),
+        "kv_pool must be a contiguous [num_blocks, 4, 32, 256] e4m3 tensor, got ", kv_pool.sizes());
+    TORCH_CHECK(block_offsets.dim() == 3 && block_offsets.size(1) == 2
+            && block_offsets.scalar_type() == at::ScalarType::Int && block_offsets.is_contiguous(),
+        "block_offsets must be a contiguous [B, 2, max_blocks_per_seq] int32 tensor");
+    int const b = static_cast<int>(block_offsets.size(0));
+    TORCH_CHECK(
+        cu_q_seqlens.numel() == b + 1 && cu_kv_seqlens.numel() == b + 1, "cu_*_seqlens must hold B + 1 entries");
+
+    at::cuda::OptionalCUDAGuard const deviceGuard(device_of(q));
+    auto const device = q.device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.get_device());
+    int64_t const t = q.size(0);
+    Tensor out = at::full({t, kNumHeads, kHeadSize}, std::numeric_limits<float>::quiet_NaN(),
+        q.options().dtype(at::ScalarType::BFloat16));
+    float const bmm1 = static_cast<float>(bmm1_scale);
+    float const bmm2 = static_cast<float>(bmm2_scale);
+    Tensor scales
+        = torch::tensor({bmm1, bmm1 * 1.4426950408889634f, bmm2}, torch::TensorOptions().dtype(torch::kFloat32))
+              .to(device, /*non_blocking=*/false);
+    Tensor splitWorkspace;
+    if (split)
+    {
+        splitWorkspace = at::empty({static_cast<int64_t>(kernels::contextFmhaSm120SplitWorkspaceBytes())},
+            q.options().dtype(at::ScalarType::Byte));
+    }
+    int const maxBlocksPerSeq = static_cast<int>(block_offsets.size(2));
+    int const maxSeqLen = maxBlocksPerSeq * 32;
+    tensorrt_llm::kernels::KVBlockArray const kv(b, maxBlocksPerSeq, 32, kNumKvHeads * kHeadSize, maxSeqLen, maxSeqLen,
+        /*sinkTokenLen=*/0, /*canUseOneMoreBlock=*/false, kv_pool.data_ptr(), /*secondaryPoolPtr=*/nullptr,
+        reinterpret_cast<tensorrt_llm::kernels::KVBlockArray::DataType*>(block_offsets.data_ptr<int32_t>()));
+    int hostKvLen = -1;
+    if (b == 1)
+    {
+        Tensor const cuKvHost = cu_kv_seqlens.to(torch::kCPU);
+        hostKvLen = cuKvHost.data_ptr<int32_t>()[1] - cuKvHost.data_ptr<int32_t>()[0];
+    }
+
+    kernels::ContextFmhaSm120TmaArgs a{};
+    a.qFp8 = q.data_ptr();
+    a.output = out.data_ptr();
+    a.cuQSeqlens = cu_q_seqlens.data_ptr<int32_t>();
+    a.cuKvSeqlens = cu_kv_seqlens.data_ptr<int32_t>();
+    a.kvCache = kv;
+    a.batch = b;
+    a.maxQSeqLen = static_cast<int>(max_q_len);
+    a.qTokens = t;
+    a.hostKvLen = hostKvLen;
+    a.bmm1ScaleDevice = scales.data_ptr<float>();
+    a.bmm2ScaleDevice = scales.data_ptr<float>() + 2;
+    a.splitWorkspace = split ? splitWorkspace.data_ptr() : nullptr;
+    a.splitWorkspaceBytes = split ? kernels::contextFmhaSm120SplitWorkspaceBytes() : 0;
+    a.multiProcessorCount = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+    kernels::runContextFmhaSm120Tma(a, stream);
     return out;
 }
 
@@ -147,9 +221,13 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         "context_fmha_sm120_test(Tensor q, Tensor kv_pool, Tensor block_offsets, Tensor cu_q_seqlens,"
         " Tensor cu_kv_seqlens, int max_q_len, float bmm1_scale, float bmm2_scale, bool split,"
         " bool skip_leading) -> Tensor");
+    m.def(
+        "context_fmha_sm120_tma_test(Tensor q, Tensor kv_pool, Tensor block_offsets, Tensor cu_q_seqlens,"
+        " Tensor cu_kv_seqlens, int max_q_len, float bmm1_scale, float bmm2_scale, bool split) -> Tensor");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
     m.impl("context_fmha_sm120_test", &TRTLLM_MV2_NS::context_fmha_sm120_test);
+    m.impl("context_fmha_sm120_tma_test", &TRTLLM_MV2_NS::context_fmha_sm120_tma_test);
 }

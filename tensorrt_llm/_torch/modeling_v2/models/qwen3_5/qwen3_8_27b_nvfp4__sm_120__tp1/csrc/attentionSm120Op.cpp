@@ -363,6 +363,17 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
         fmha.splitWorkspace = base + ws.split;
         fmha.skipLeadingQTiles = skip_leading_q_tiles;
         fmha.multiProcessorCount = sms;
+        fmha.qTokens = tokens;
+        fmha.hostKvLen = batch == 1 ? host_past_key_value_lengths.data_ptr<int32_t>()[0] : -1;
+        // The TMA kernel runs 128-row q-tiles and splits along KV only for a single sequence: a batch holding a chunk
+        // of under 64 rows next to others stays on the fmha_v2 kernel (64-row q-tiles, last q-tile split for 1 to 3
+        // sequences), where that chunk's q-tiles would otherwise each stream the whole cached prefix for a few rows.
+        int minQ = maxQ;
+        for (int i = 0; i < batch; ++i)
+        {
+            minQ = std::min(minQ, static_cast<int>(host_context_lengths.data_ptr<int32_t>()[i]));
+        }
+        fmha.allowTma = batch == 1 || minQ >= 64;
         kernels::runContextFmhaSm120(fmha, stream);
     }
 

@@ -97,6 +97,14 @@ def _context_fmha_sm120_test(
     return q.new_empty(q.shape, dtype=torch.bfloat16)
 
 
+@torch.library.register_fake(f"{_NS}::context_fmha_sm120_tma_test")
+def _context_fmha_sm120_tma_test(
+    q, kv_pool, block_offsets, cu_q_seqlens, cu_kv_seqlens, max_q_len, bmm1_scale, bmm2_scale, split
+):
+    # FP8 q [T, 24, 256] -> BF16 [T, 24, 256].
+    return q.new_empty(q.shape, dtype=torch.bfloat16)
+
+
 @torch.library.register_fake(f"{_NS}::attention_sm120_workspace_bytes")
 def _attention_sm120_workspace_bytes(max_tokens, max_seqs):
     # A host-side sizing query, called once when the KV cache is bound; never traced.

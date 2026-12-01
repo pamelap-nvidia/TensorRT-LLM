@@ -17,8 +17,13 @@ CUDA kernels live in `csrc/` and build into `libth_modeling_v2_qwen3_5.so`: the 
 (plain and with the fused conv1d update), a cuda-core W4A4 GEMM for decode rows, the Marlin
 W4A16 GEMM with launch tables for this checkpoint's shapes (`marlin/`), the gate_up GEMM with
 the SwiGLU + NVFP4 epilogue, and the attention op: the engine's KV-cache append, then the
-SM120 e4m3 head-256 context FMHA (`fmha/`) and the XQA decode kernel compiled ahead of time
-(`xqa/`, with the one-wave multi-block cap and the shared-prefix (cascade) pass).
+SM120 e4m3 head-256 prompt attention (`fmha/`) and the XQA decode kernel compiled ahead of time
+(`xqa/`, with the one-wave multi-block cap and the shared-prefix (cascade) pass). The prompt
+attention runs a TMA kernel (`fmha/contextFmhaSm120Tma.cu`: 128-row q-tiles, one CTA per SM, a
+TMA loader warpgroup, the last partial wave of one long-prefix sequence split along KV); the
+fmha_v2-derived kernel (`fmha/contextFmhaSm120.cu`) keeps the last layer's last-q-tile split,
+batches that hold a chunk under 64 rows next to other sequences, and
+`TRTLLM_Q27_CTX_FMHA=v2`.
 
 Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 

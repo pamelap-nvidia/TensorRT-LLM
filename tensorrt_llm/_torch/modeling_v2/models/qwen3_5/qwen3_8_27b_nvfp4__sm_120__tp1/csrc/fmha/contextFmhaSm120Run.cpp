@@ -20,8 +20,10 @@
 
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/contextFmhaSm120Run.h"
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/fmha/contextFmhaSm120.h"
+#include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/fmha/contextFmhaSm120Tma.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 TRTLLM_MV2_NAMESPACE_BEGIN
@@ -42,6 +44,18 @@ uint32_t floatBits(float x)
     return u;
 }
 
+// TRTLLM_Q27_CTX_FMHA: "v2" keeps the fmha_v2-derived kernel for every prompt; anything else (default) allows the TMA
+// kernel.
+bool tmaKernelEnabled()
+{
+    static bool const sEnabled = []
+    {
+        char const* v = std::getenv("TRTLLM_Q27_CTX_FMHA");
+        return v == nullptr || std::strcmp(v, "v2") != 0;
+    }();
+    return sEnabled;
+}
+
 } // namespace
 
 size_t contextFmhaSm120SplitWorkspaceBytes()
@@ -51,6 +65,27 @@ size_t contextFmhaSm120SplitWorkspaceBytes()
 
 void runContextFmhaSm120(ContextFmhaSm120Args const& a, cudaStream_t stream)
 {
+    if (a.allowTma && !a.skipLeadingQTiles && tmaKernelEnabled())
+    {
+        ContextFmhaSm120TmaArgs t{};
+        t.qFp8 = a.qFp8;
+        t.output = a.output;
+        t.cuQSeqlens = a.cuQSeqlens;
+        t.cuKvSeqlens = a.cuKvSeqlens;
+        t.kvCache = a.kvCache;
+        t.batch = a.batch;
+        t.maxQSeqLen = a.maxQSeqLen;
+        t.qTokens = a.qTokens;
+        t.hostKvLen = a.hostKvLen;
+        t.bmm1ScaleDevice = a.bmm1ScaleDevice;
+        t.bmm2ScaleDevice = a.bmm2ScaleDevice;
+        t.splitWorkspace = a.splitWorkspace;
+        t.splitWorkspaceBytes = a.splitWorkspace != nullptr ? kContextFmhaSm120SplitWorkspaceBytes : 0;
+        t.multiProcessorCount = a.multiProcessorCount;
+        runContextFmhaSm120Tma(t, stream);
+        return;
+    }
+
     bert::Fused_multihead_attention_params_v2 params{};
     params.b = a.batch;
     params.s = a.maxQSeqLen;
