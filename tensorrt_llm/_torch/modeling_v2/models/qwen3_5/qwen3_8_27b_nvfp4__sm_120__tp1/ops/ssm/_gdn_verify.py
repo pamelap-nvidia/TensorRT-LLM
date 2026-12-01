@@ -219,3 +219,92 @@ def conv_snapshots(mixed_qkv, conv, slots, snap, n: int, p: int):
         W=w,
         BD=bd,
     )
+
+
+@triton.jit
+def _conv_verify_kernel(
+    x,
+    x_stride,
+    conv,
+    conv_s0,
+    conv_s1,
+    conv_s2,
+    w,
+    w_s0,
+    slots,
+    snap,
+    snap_s0,
+    snap_s1,
+    snap_s2,
+    D,
+    P: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """The verify step's whole conv in one launch: for each token in order, its window snapshot
+    (`_conv_snap_kernel`'s), the causal conv step (``causal_conv1d_update``'s seqlen-1 kernel:
+    the `fmaf` chain over the taps from 0, ``v * rcp_rn(1 + __expf(-v))``, one rounding to the
+    row's dtype, written over the input), and the window's advance; the state is written once."""
+    n = tl.program_id(0).to(tl.int64)
+    d = tl.program_id(1) * BD + tl.arange(0, BD)
+    m = d < D
+    slot = tl.load(slots + n).to(tl.int64)
+    ok = m & (slot >= 0)
+    w0 = tl.load(w + d * w_s0 + 0, mask=m, other=0.0).to(tl.float32)
+    w1 = tl.load(w + d * w_s0 + 1, mask=m, other=0.0).to(tl.float32)
+    w2 = tl.load(w + d * w_s0 + 2, mask=m, other=0.0).to(tl.float32)
+    w3 = tl.load(w + d * w_s0 + 3, mask=m, other=0.0).to(tl.float32)
+    cp = conv + slot * conv_s0 + d * conv_s1
+    s0 = tl.load(cp, mask=ok, other=0.0)
+    s1 = tl.load(cp + conv_s2, mask=ok, other=0.0)
+    s2 = tl.load(cp + 2 * conv_s2, mask=ok, other=0.0)
+    for t in tl.static_range(P):
+        xp = x + (n * P + t) * x_stride + d
+        xt = tl.load(xp, mask=ok, other=0.0)
+        sp = snap + n * snap_s0 + t * snap_s1 + d * snap_s2
+        tl.store(sp, s1, mask=ok)
+        tl.store(sp + 1, s2, mask=ok)
+        tl.store(sp + 2, xt, mask=ok)
+        acc = tl.fma(w0, s0.to(tl.float32), 0.0)
+        acc = tl.fma(w1, s1.to(tl.float32), acc)
+        acc = tl.fma(w2, s2.to(tl.float32), acc)
+        acc = tl.fma(w3, xt.to(tl.float32), acc)
+        y = acc * libdevice.rcp_rn(1.0 + libdevice.fast_expf(-acc))
+        tl.store(xp, y.to(xp.dtype.element_ty), mask=ok)
+        s0 = s1
+        s1 = s2
+        s2 = xt
+    tl.store(cp, s0, mask=ok)
+    tl.store(cp + conv_s2, s1, mask=ok)
+    tl.store(cp + 2 * conv_s2, s2, mask=ok)
+
+
+def conv_verify(mixed_qkv, conv, weight, slots, snap, n: int, p: int):
+    """``conv_snapshots`` followed by ``p`` single-token ``causal_conv1d_update`` steps (SiLU, no
+    bias) over ``mixed_qkv`` `[n*p, D]` (request-major rows, any row stride), in one launch and
+    bitwise equal to that sequence: fills ``snap[:n, :p]``, writes the conv output over
+    ``mixed_qkv`` and advances each named slot of ``conv`` `[S, D, 3]` by ``p`` tokens. Width 4 only
+    (the model's ``conv_w`` `[D, 4]`); a slot of -1 is skipped."""
+    d = conv.shape[1]
+    assert conv.shape[2] == 3 and weight.shape == (d, 4), (tuple(conv.shape), tuple(weight.shape))
+    assert weight.stride(1) == 1 and snap.stride(3) == 1 and mixed_qkv.stride(1) == 1
+    assert conv.dtype == mixed_qkv.dtype == weight.dtype == snap.dtype
+    bd = 128
+    _conv_verify_kernel[(n, triton.cdiv(d, bd))](
+        mixed_qkv,
+        mixed_qkv.stride(0),
+        conv,
+        conv.stride(0),
+        conv.stride(1),
+        conv.stride(2),
+        weight,
+        weight.stride(0),
+        slots,
+        snap,
+        snap.stride(0),
+        snap.stride(1),
+        snap.stride(2),
+        d,
+        P=p,
+        BD=bd,
+        num_warps=4,
+    )

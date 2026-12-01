@@ -123,7 +123,7 @@ from .ops.norm.gemma_add_rmsnorm_nvfp4 import gemma_add_rmsnorm_nvfp4
 from .ops.norm.rms_norm_gated_nvfp4 import rms_norm_gated_nvfp4
 from .ops.quantization import _nvfp4_recipes as _recipes
 from .ops.ssm._gdn_replay import gdn_replay, gdn_replay_layers, gdn_verify_save, replay_buffers
-from .ops.ssm._gdn_verify import conv_snapshots, gdn_verify
+from .ops.ssm._gdn_verify import conv_snapshots, conv_verify, gdn_verify
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.flashinfer_chunk_gated_delta_rule_q8 import flashinfer_chunk_gated_delta_rule_q8
 from .ops.ssm.gdn_decode_t1 import gdn_decode_t1
@@ -187,6 +187,11 @@ _VERIFY_ATTN = os.environ.get("TRTLLM_Q27_VERIFY_ATTN", "specdec")
 assert _VERIFY_ATTN in ("specdec", "copies"), f"TRTLLM_Q27_VERIFY_ATTN={_VERIFY_ATTN!r}"
 #: ... and the "copies" path's shared-prefix pass (0: never; see DecodeTarget._attention).
 _VERIFY_SHARED_PREFIX_MIN_BATCH = int(os.environ.get("TRTLLM_Q27_VERIFY_CASCADE_MIN_BATCH", "0"))
+#: The verify step's GDN conv (`_verify_gdn`): "fused", one launch per layer for the window
+#: snapshots, the p conv steps and the window advance (`conv_verify`); "split", the snapshot
+#: kernel then p single-token `causal_conv1d_update` launches. Bitwise equal.
+_VERIFY_CONV = os.environ.get("TRTLLM_Q27_VERIFY_CONV", "fused")
+assert _VERIFY_CONV in ("fused", "split"), f"TRTLLM_Q27_VERIFY_CONV={_VERIFY_CONV!r}"
 
 #: Recurrent-state pool slot id the kernels skip.
 _PAD_SLOT_ID = -1
@@ -848,7 +853,9 @@ class _EmbedTokens(nn.Module):
 
 def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.Tensor:
     """One GDN layer over `n` generation requests of `p` rows each (request-major). The conv
-    advances through the `p` tokens in `p` launches (in place on the rows, as a decode step);
+    advances through the `p` tokens in one launch that also takes each token's window snapshot
+    (`conv_verify`; `TRTLLM_Q27_VERIFY_CONV=split`: the snapshot kernel and `p` single-token
+    launches, bitwise equal), in place on the rows as a decode step would;
     the recurrence is one launch that carries each request's state through all `p` tokens and
     either saves every token's raw inputs (a replaying manager: `_replay_gdn` re-applies the
     accepted ones at acceptance) or stores the state after every token to the manager's
@@ -863,12 +870,15 @@ def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.T
     o = torch.empty(
         [n * p, core.num_v_heads, core.head_v_dim], dtype=mixed_qkv.dtype, device=mixed_qkv.device
     )
-    conv_snapshots(mixed_qkv, conv, slots, int_conv, n, p)
-    rows = mixed_qkv.view(n, p, mixed_qkv.shape[1])
-    for t in range(p):
-        causal_conv1d_update(
-            rows[:, t], conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
-        )
+    if _VERIFY_CONV == "fused":
+        conv_verify(mixed_qkv, conv, w[f"l{i}_conv_w"], slots, int_conv, n, p)
+    else:
+        conv_snapshots(mixed_qkv, conv, slots, int_conv, n, p)
+        rows = mixed_qkv.view(n, p, mixed_qkv.shape[1])
+        for t in range(p):
+            causal_conv1d_update(
+                rows[:, t], conv, w[f"l{i}_conv_w"], None, True, None, slots, _PAD_SLOT_ID
+            )
     q, k, v = _qkv_views(core, mixed_qkv)
     if bound.saved is not None:
         gdn_verify_save(
