@@ -49,7 +49,9 @@ split, and on the final layer of a prefill step the leading q-tiles skipped when
 context's last row is read) and its XQA decode kernel (multi-block count capped at one CTA
 wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math). A decode-graph verify
 step runs the XQA kernel built with SPEC_DEC: one CTA holds a request's 1 + draft_len rows of
-one KV head, so its KV is read once per step.
+one KV head, so its KV is read once per step. A mixed step under speculation runs the same
+SPEC_DEC launch over its generation requests' verify rows, after the context FMHA over the
+context rows alone.
 
 **The final layer of a long prefill step** (eager, at least 2048 rows, some context rows)
 runs its output gate, o_proj, post-attention norm, MLP and final norm only on the rows the
@@ -121,6 +123,7 @@ from .ops.attention.attention_sm120 import (
     AttentionSm120Buffers,
     attention_sm120,
     attention_sm120_verify,
+    verify_rows_x,
 )
 from .ops.attention.qkv_gemma_rmsnorm_rope_gate import qkv_gemma_rmsnorm_rope_gate
 from .ops.embedding.masked_embedding_gather import masked_embedding_gather
@@ -207,6 +210,14 @@ _VERIFY_SHARED_PREFIX_MIN_BATCH = int(os.environ.get("TRTLLM_Q27_VERIFY_CASCADE_
 #: kernel then p single-token `causal_conv1d_update` launches. Bitwise equal.
 _VERIFY_CONV = os.environ.get("TRTLLM_Q27_VERIFY_CONV", "fused")
 assert _VERIFY_CONV in ("fused", "split"), f"TRTLLM_Q27_VERIFY_CONV={_VERIFY_CONV!r}"
+#: A mixed step's verify rows (PrefillTarget._attention_core): "specdec", the verify step's
+#: SPEC_DEC launch after the context FMHA over the context rows alone; "fmha", the context FMHA
+#: over them as p-row chunked contexts beside the real ones, where each chain streams its
+#: request's whole KV through a q-tile of a few rows and keeps the batch off the TMA kernel.
+_MIXED_VERIFY_ATTN = os.environ.get("TRTLLM_Q27_MIXED_VERIFY_ATTN", "specdec")
+assert _MIXED_VERIFY_ATTN in ("specdec", "fmha"), (
+    f"TRTLLM_Q27_MIXED_VERIFY_ATTN={_MIXED_VERIFY_ATTN!r}"
+)
 
 #: Recurrent-state pool slot id the kernels skip.
 _PAD_SLOT_ID = -1
@@ -921,7 +932,9 @@ class _PrefillStep(NamedTuple):
     """One step's host-side state, built by `PrefillTarget.prepare` and read by the forward
     and its breaks. `num_tokens` is the batch's row count `n` and `physical_tokens` the `T`
     rows the forward runs over: `n`, or the breakable prefill CUDA graph bucket the step was
-    padded to. A new one replaces it every step, so no break reads a previous step's."""
+    padded to. A new one replaces it every step, so no break reads a previous step's.
+    `attn` is the context FMHA's arguments; on a mixed step under speculation `verify` is the
+    verify rows' SPEC_DEC arguments (the first attention layer adds their per-row tensors)."""
 
     num_tokens: int
     physical_tokens: int
@@ -929,6 +942,7 @@ class _PrefillStep(NamedTuple):
     num_prefills: int
     num_decodes: int
     attn: dict
+    verify: dict | None
     si_p: torch.Tensor
     si_d: torch.Tensor
     hi_p: torch.Tensor
@@ -1014,7 +1028,32 @@ class PrefillTarget:
             # The rows the logits processor reads, in its order.
             row_slice = torch.cumsum(md.seq_lens_cuda[:batch], dim=0, dtype=torch.long) - 1
         attn = self.step_args(md)
-        if p > 1 and num_decodes > 0:
+        verify = None
+        if p > 1 and num_decodes > 0 and _MIXED_VERIFY_ATTN == "specdec":
+            # The context FMHA over the contexts alone (its batch is the contexts' slice of
+            # every per-sequence array), then the verify step's SPEC_DEC launch over the
+            # generation requests' slices: each request's KV read once, and a context batch
+            # without p-row chains keeps the TMA kernel.
+            ctx, gen = slice(0, num_prefills), slice(num_prefills, batch)
+            full = attn
+            attn = dict(
+                full,
+                sequence_length=full["sequence_length"][ctx],
+                host_past_key_value_lengths=full["host_past_key_value_lengths"][ctx],
+                context_lengths=full["context_lengths"][ctx],
+                host_context_lengths=full["host_context_lengths"][ctx],
+                kv_cache_block_offsets=full["kv_cache_block_offsets"][:, ctx],
+            )
+            verify = dict(
+                sequence_length=full["sequence_length"][gen],
+                host_past_key_value_lengths=full["host_past_key_value_lengths"][gen],
+                kv_cache_block_offsets=full["kv_cache_block_offsets"][:, gen],
+                host_kv_cache_pool_pointers=full["host_kv_cache_pool_pointers"],
+                host_kv_cache_pool_mapping=full["host_kv_cache_pool_mapping"],
+                tokens_per_block=full["tokens_per_block"],
+                max_seq_len=full["max_seq_len"],
+            )
+        elif p > 1 and num_decodes > 0:
             # The verify rows run through the context FMHA as chunked-context requests of `p`
             # rows each, beside the real contexts: one pass, causal over the cached prefix.
             q_dev = md.prompt_lens_cuda_runtime
@@ -1045,6 +1084,7 @@ class PrefillTarget:
             num_prefills=num_prefills,
             num_decodes=num_decodes,
             attn=attn,
+            verify=verify,
             si_p=si_p,
             si_d=si_d,
             hi_p=hi_p,
@@ -1093,13 +1133,17 @@ class PrefillTarget:
     def _attention_core(self, qkv, attn_out, i: int) -> None:
         """Break: the KV-cache append and the attention of the step's `n` rows. Writes rows
         `[:n]` of `attn_out` `[T, q_width]` in place and zeroes rows `[n:]`. Every per-step
-        value comes from the step `prepare` built, none through an argument."""
+        value comes from the step `prepare` built, none through an argument. On a mixed step
+        under speculation the context FMHA takes the first `num_prefill_tokens` rows and the
+        verify step's SPEC_DEC launch the generation requests' chains after them."""
         core = self.core
         step = self._step
         n = step.num_tokens
+        v = step.verify
+        c = n if v is None else step.num_prefill_tokens
         attention_sm120(
-            qkv[:n],
-            attn_out[:n],
+            qkv[:c],
+            attn_out[:c],
             layer_idx=core._bound.pool_idx[i],
             kv_scale_orig_quant=core.kv_scale_orig_quant,
             kv_scale_quant_orig=core.kv_scale_quant_orig,
@@ -1109,6 +1153,24 @@ class PrefillTarget:
             shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
             **step.attn,
         )
+        if v is not None:
+            p = self._p
+            if "sequence_length_x" not in v:
+                # Once per step, on the device lengths the forward sees.
+                v["sequence_length_x"], v["kv_cache_block_offsets_x"] = verify_rows_x(
+                    v["sequence_length"], v["kv_cache_block_offsets"], p
+                )
+            attention_sm120_verify(
+                qkv[c:n],
+                attn_out[c:n],
+                q_seq_len=p,
+                layer_idx=core._bound.pool_idx[i],
+                kv_scale_orig_quant=core.kv_scale_orig_quant,
+                kv_scale_quant_orig=core.kv_scale_quant_orig,
+                buffers=core._bound.attn_buffers,
+                q_scaling=_Q_SCALING,
+                **v,
+            )
         attn_out[n:].zero_()
 
     def _gdn(self, L: _Layer, x, out):

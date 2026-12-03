@@ -6,7 +6,7 @@ serving from concurrency 1 to 128. It claims the ModelOpt MIXED_PRECISION checkp
 attention and Gated-DeltaNet projections, NVFP4 MLP and lm_head) with an fp8 KV cache
 (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool (int16 row codes with
 fp32 row scales in an int8-typed pool, `kv_cache_config.mamba_ssm_cache_dtype='int8'`, which only a target that claims the model may
-ask for), without speculative decoding and with prefill steps run eagerly or, under
+ask for), with or without MTP-Eagle one-model speculative decoding, and with prefill steps run eagerly or, under
 `prefill_cuda_graph_backend: breakable`, as breakable CUDA graphs: the row-wise work replays
 from the graph and each layer's attention core and Gated-DeltaNet recurrence run eagerly
 between its segments (`piecewise` is declined: it would torch.compile the model). The vision half of the
@@ -26,7 +26,10 @@ attention runs a TMA kernel (`fmha/contextFmhaSm120Tma.cu`: 128-row q-tiles, one
 TMA loader warpgroup, the last partial wave of one long-prefix sequence split along KV); the
 fmha_v2-derived kernel (`fmha/contextFmhaSm120.cu`) keeps the last layer's last-q-tile split,
 batches that hold a chunk under 64 rows next to other sequences, and
-`TRTLLM_Q27_CTX_FMHA=v2`.
+`TRTLLM_Q27_CTX_FMHA=v2`. Under MTP the verify rows of every step, decode or mixed, run the XQA
+kernel built with SPEC_DEC (`xqaSpecDecSm120.cu`), which reads a request's KV once for its
+1 + draft_len rows; a mixed step's prompt attention then sees the contexts alone
+(`TRTLLM_Q27_MIXED_VERIFY_ATTN=fmha` runs the chains through it as short contexts instead).
 
 Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 

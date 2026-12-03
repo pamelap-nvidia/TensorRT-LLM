@@ -17,7 +17,11 @@ q/k norms applied) and, for one engine step:
 ``attention_sm120_verify`` is the MTP verify step's: each request's ``p`` draft-chain rows
 appended as single-token sequences, then one XQA launch built with SPEC_DEC
 (``csrc/xqaSpecDecSm120.cu``) that attends a request's ``p`` rows together, so its KV is read
-once per request instead of once per row.
+once per request instead of once per row. ``verify_rows_x`` derives its per-row arguments from
+the per-request ones. A mixed step (contexts beside verify chains) makes two calls over the
+same step: ``attention_sm120`` over the context rows and the contexts' slices of the step's
+arrays, then ``attention_sm120_verify`` over the chains and the generation requests' slices
+(views: the op reads each array from its first element).
 
 ``AttentionSm120Buffers`` owns the op's workspace and its semaphores (zeroed once, kept for
 the life of the KV cache binding: the decode kernel leaves them at zero).
@@ -157,3 +161,17 @@ def attention_sm120_verify(
         spec_mask,
         q_scaling,
     )
+
+
+def verify_rows_x(
+    sequence_length: torch.Tensor, kv_cache_block_offsets: torch.Tensor, q_seq_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``attention_sm120_verify``'s per-row arguments for ``n`` chains of ``q_seq_len`` rows:
+    ``sequence_length_x`` (row ``r * p + t`` is a single-token sequence of
+    ``sequence_length[r] - (p - 1 - t)`` tokens) and ``kv_cache_block_offsets_x`` (request
+    ``r``'s page table once per row), from the requests' ``sequence_length`` ``[n]`` (int32) and
+    ``kv_cache_block_offsets`` ``[pools, n, 2, max_blocks]``, either of them a view."""
+    p = q_seq_len
+    back = torch.arange(p - 1, -1, -1, dtype=torch.int32, device=sequence_length.device)
+    seq_x = (sequence_length[:, None] - back).reshape(-1)
+    return seq_x, kv_cache_block_offsets.repeat_interleave(p, dim=1)
