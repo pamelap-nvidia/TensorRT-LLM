@@ -252,7 +252,7 @@ def test_on_sm103_does_not_match(monkeypatch):
     [
         (dict(dtype="auto", mamba_ssm_cache_dtype="int8"), {}, "KV cache"),
         (dict(dtype="fp8", mamba_ssm_cache_dtype="bfloat16"), {}, "recurrent-state cache"),
-        (_SERVED_KV, dict(prefill_cuda_graph_backend="breakable"), "prefill_cuda_graph_backend"),
+        (_SERVED_KV, dict(prefill_cuda_graph_backend="piecewise"), "torch.compile"),
         (_SERVED_KV, dict(attn_backend="FLASHINFER"), "attn_backend='FLASHINFER'"),
         (_SERVED_KV, dict(lora_config=LoraConfig()), "LoRA"),
         (
@@ -279,7 +279,7 @@ def test_on_sm103_does_not_match(monkeypatch):
     ids=[
         "bf16-kv",
         "bf16-state",
-        "breakable-prefill-graph",
+        "piecewise-prefill-graph",
         "flashinfer-attention",
         "lora",
         "skip-softmax",
@@ -293,6 +293,14 @@ def test_engine_choices_the_target_refuses(kv, kwargs, missed):
     assert modeling_v2_resolve(config, _llm_args("auto", kv=kv, **kwargs)) is None
     with pytest.raises(ValueError, match=missed):
         modeling_v2_resolve(config, _llm_args("require", kv=kv, **kwargs))
+
+
+def test_breakable_prefill_graph_is_claimed():
+    """A breakable prefill CUDA graph replays the target's own prefill body and runs its
+    attention and Gated-DeltaNet cores as breaks, so the target claims the deployment."""
+    config = _model_config(_qwen38_config())
+    args = _llm_args("require", prefill_cuda_graph_backend="breakable")
+    assert modeling_v2_resolve(config, args) is not None
 
 
 def test_sparse_attention_on_the_model_config_is_refused():

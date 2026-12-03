@@ -7,9 +7,9 @@ full-attention layer (24 q / 4 kv heads of 256, a sigmoid output gate interleave
 per head, interleaved mRoPE over a quarter of each head), the rest Gated-DeltaNet layers
 (16 key / 48 value heads of 128, a width-4 causal conv), each followed by a dense SwiGLU
 MLP of 17408. The core holds the weights `weights.py` declares and the copies it derives;
-`PrefillTarget` (any batch with context rows, run eagerly) and `DecodeTarget`
-(generation-only, captured in the engine's decode CUDA graphs) run a step over it,
-passing every argument to every op at the call site.
+`PrefillTarget` (any batch with context rows, run eagerly or as a breakable prefill CUDA
+graph) and `DecodeTarget` (generation-only, captured in the engine's decode CUDA graphs) run
+a step over it, passing every argument to every op at the call site.
 
 **Every projection is routed by the step's row count** (the CUDA-graph-padded batch at
 decode, all tokens of a prefill or mixed step). The FP8 checkpoint projections run on
@@ -27,8 +27,21 @@ KV cache (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool
 rows of int16 codes (two byte rows each) plus four rows of fp32 row scales), on the V2 hybrid
 cache manager; MTP-Eagle one-model speculation (the engine's MTP worker around this target,
 verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset and its
-MLP on NVFP4 copies); eager
-prefill steps.
+MLP on NVFP4 copies); prefill steps run eagerly or, under `prefill_cuda_graph_backend:
+breakable`, as breakable CUDA graphs (`piecewise` would torch.compile the model, which the
+target does not implement).
+
+**Breakable prefill CUDA graph.** The engine captures the core's `forward` (the body, not the
+shell) once per `prefill_capture_num_tokens` bucket, pads a step with context rows up to the
+nearest bucket and replays the graph without calling the body. Whatever a step reads from the
+host is therefore read in `begin_step`, which the shell calls before every forward:
+`PrefillTarget.prepare` keeps it in one `_PrefillStep`. The prefill body is row-wise over the
+`T` rows it is handed and routes every projection by `T`; the two parts that read the step's
+batch are breaks (`catalog/graph/eager_on_graph`) that run eagerly between the captured
+segments: each attention layer's KV-cache append and attention (`_attention_core`) and each
+Gated-DeltaNet layer's conv and recurrence (`_gdn_core`), each writing rows `[:n]` of a fixed
+output and zeroing rows `[n:]`. A padded step routes as its bucket, so its projections can
+take the path of a larger row count than the eager step would.
 
 **Attention** runs on the target's own op (`ops/attention/attention_sm120`, `csrc/`): the
 engine's KV-cache append, then the target's context FMHA (base-2 softmax, last q-tile KV
@@ -67,6 +80,7 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.ops.activation.fused_sigmoid_mul_inplace import (  # noqa: E501
     fused_sigmoid_mul_inplace,
@@ -89,6 +103,7 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _stack_state_views
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -587,7 +602,11 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         spec_metadata=None,
     ) -> None:
         """Check what holds for every step, bind the cache manager, choose the target and
-        let it prepare the step's host-side state."""
+        let it prepare the step's host-side state.
+
+        The shell calls it before `forward`, on every step: a breakable prefill CUDA graph
+        captures `forward` and replays it without calling it, so whatever a step reads from
+        the host is read here."""
         assert self._prefill is not None and self._decode is not None, (
             "load_weights must run before forward"
         )
@@ -607,7 +626,14 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         # Every generation request carries its last accepted token and the drafts of the step.
         self._p = 1 if spec_metadata is None else 1 + int(spec_metadata.runtime_draft_len)
         assert self._p <= self.spec_width, (self._p, self.spec_width)
-        self._select_target(attn_metadata).prepare(attn_metadata, return_context_logits, self._p)
+        target = self._select_target(attn_metadata)
+        if target is self._prefill:
+            # The activation rows: the batch's, or the prefill CUDA graph bucket they were
+            # padded to.
+            rows = (input_ids if input_ids is not None else inputs_embeds).shape[0]
+            target.prepare(attn_metadata, return_context_logits, self._p, physical_tokens=rows)
+        else:
+            target.prepare(attn_metadata, return_context_logits, self._p)
         self._step_begun = True
 
     def forward(
@@ -892,9 +918,13 @@ def _verify_gdn(core, i: int, mixed_qkv, a, b, slots, n: int, p: int) -> torch.T
 
 
 class _PrefillStep(NamedTuple):
-    """One step's host-side state, built by `PrefillTarget.prepare`."""
+    """One step's host-side state, built by `PrefillTarget.prepare` and read by the forward
+    and its breaks. `num_tokens` is the batch's row count `n` and `physical_tokens` the `T`
+    rows the forward runs over: `n`, or the breakable prefill CUDA graph bucket the step was
+    padded to. A new one replaces it every step, so no break reads a previous step's."""
 
     num_tokens: int
+    physical_tokens: int
     num_prefill_tokens: int
     num_prefills: int
     num_decodes: int
@@ -909,8 +939,9 @@ class _PrefillStep(NamedTuple):
 
 
 class PrefillTarget:
-    """Any batch with context rows, possibly with generation rows beside them, run
-    eagerly."""
+    """Any batch with context rows, possibly with generation rows beside them: run eagerly,
+    or under `prefill_cuda_graph_backend: breakable` as a breakable CUDA graph of the step
+    padded to its bucket (the module docstring)."""
 
     def __init__(self, core: Qwen3827BTp1ModelingV2) -> None:
         self.core = core
@@ -920,7 +951,14 @@ class PrefillTarget:
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         return _step_args(md, md.num_contexts, md.num_ctx_tokens)
 
-    def prepare(self, md, return_context_logits: bool, p: int = 1) -> None:
+    def prepare(
+        self, md, return_context_logits: bool, p: int = 1, physical_tokens: int | None = None
+    ) -> None:
+        """Everything this step reads from the host, kept for the forward and its breaks as
+        one `_PrefillStep`. Called by the core's `begin_step` on every step with context rows,
+        before the forward: on a step a breakable prefill graph replays, this and the breaks
+        are all of this target that runs. `physical_tokens` is the `T` activation rows the
+        engine hands the forward (`n` when omitted)."""
         if self._contract_pending:
             try:
                 self.step_args(md)
@@ -929,11 +967,13 @@ class PrefillTarget:
             self._contract_pending = False
         self._p = p
         spec = self.core.spec_config is not None
-        assert md.padded_num_tokens is None, (
-            "a padded prefill step: this target runs prefill steps eagerly and unpadded"
-        )
         mm = md.mamba_metadata
         num_tokens = md.num_tokens
+        physical = num_tokens if physical_tokens is None else physical_tokens
+        assert physical in (num_tokens, md.padded_num_tokens), (
+            f"the engine handed {physical} activation rows for a batch its metadata describes "
+            f"as {num_tokens} tokens (padded_num_tokens={md.padded_num_tokens})"
+        )
         batch = md.num_seqs
         num_prefills = md.num_contexts
         num_decodes = batch - num_prefills
@@ -967,6 +1007,9 @@ class PrefillTarget:
             and num_tokens >= _ROW_SLICE_MIN_ROWS
             and batch < num_tokens
             and not AutoTuner.get().is_tuning_mode
+            # A breakable prefill graph (its warmup, capture and every replay) runs the final
+            # layer on all `T` rows: the read rows are per step, the graph's rows are not.
+            and not is_in_breakable_cuda_graph()
         ):
             # The rows the logits processor reads, in its order.
             row_slice = torch.cumsum(md.seq_lens_cuda[:batch], dim=0, dtype=torch.long) - 1
@@ -997,6 +1040,7 @@ class PrefillTarget:
             )
         self._step = _PrefillStep(
             num_tokens=num_tokens,
+            physical_tokens=physical,
             num_prefill_tokens=num_prefill_tokens,
             num_prefills=num_prefills,
             num_decodes=num_decodes,
@@ -1014,10 +1058,15 @@ class PrefillTarget:
     def rows_selected(self) -> bool:
         return self._step is not None and self._step.row_slice is not None
 
-    def _attention(self, L: _Layer, x, residual, positions):
+    def _attention(self, L: _Layer, x, residual, positions, attn_out):
+        """One gated full-attention layer over the `T` rows. The input projection, the q/k
+        norm with mRoPE and the output gate with o_proj are row-wise and run here; the
+        KV-cache append and the attention read the step's batch and run in the
+        `_attention_core` break, which leaves the attention output in `attn_out`
+        `[T, q_width]`."""
         core = self.core
         step = self._step
-        rows = step.num_tokens
+        rows = step.physical_tokens
         i = L.i
         w = core.w
         qkv = _qkv(core, i, x, rows)
@@ -1034,32 +1083,42 @@ class PrefillTarget:
             core.rotary_dim,
             core.mrope_section,
         )
-        attn_out = torch.empty([rows, core.q_width], dtype=x.dtype, device=x.device)
+        eager_on_graph(qkv, attn_out, i, inner=self._attention_core)
+        if L.is_last and step.row_slice is not None:
+            # Eager steps only: a breakable graph never slices (`prepare`).
+            idx = step.row_slice
+            return _attention_out(core, L, attn_out[idx], gate[idx], rows), residual[idx]
+        return _attention_out(core, L, attn_out, gate, rows), residual
+
+    def _attention_core(self, qkv, attn_out, i: int) -> None:
+        """Break: the KV-cache append and the attention of the step's `n` rows. Writes rows
+        `[:n]` of `attn_out` `[T, q_width]` in place and zeroes rows `[n:]`. Every per-step
+        value comes from the step `prepare` built, none through an argument."""
+        core = self.core
+        step = self._step
+        n = step.num_tokens
         attention_sm120(
-            qkv,
-            attn_out,
+            qkv[:n],
+            attn_out[:n],
             layer_idx=core._bound.pool_idx[i],
             kv_scale_orig_quant=core.kv_scale_orig_quant,
             kv_scale_quant_orig=core.kv_scale_quant_orig,
             buffers=core._bound.attn_buffers,
             q_scaling=_Q_SCALING,
-            skip_leading_q_tiles=L.is_last and step.skip_leading_q_tiles,
+            skip_leading_q_tiles=core.layers_view[i].is_last and step.skip_leading_q_tiles,
             shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
             **step.attn,
         )
-        if L.is_last and step.row_slice is not None:
-            idx = step.row_slice
-            attn_out, gate, residual = attn_out[idx], gate[idx], residual[idx]
-        return _attention_out(core, L, attn_out, gate, rows), residual
+        attn_out[n:].zero_()
 
-    def _gdn(self, L: _Layer, x):
+    def _gdn(self, L: _Layer, x, out):
+        """One Gated-DeltaNet layer over the `T` rows. The input projections and the
+        gated-norm epilogue with out_proj are row-wise and run here; the conv and the
+        recurrence read the step's batch and run in the `_gdn_core` break, which leaves the
+        recurrence output in `out` `[1, T, num_v_heads, head_v_dim]`."""
         core = self.core
-        step = self._step
-        rows = step.num_tokens
+        rows = self._step.physical_tokens
         i = L.i
-        w = core.w
-        bound = core._bound
-        conv, ssm = bound.conv[i], bound.ssm[i]
         if rows >= _BA_FORK_MIN_ROWS and not torch.cuda.is_current_stream_capturing():
             # in_proj_ba on the aux stream beside the W4A4 in_proj_qkvz, in
             # maybe_execute_in_parallel's order.
@@ -1080,28 +1139,42 @@ class PrefillTarget:
                 core.aux_stream,
                 disable_on_compile=True,
             )
-        mixed_qkv, z, a, b = _split_gdn(core, proj, ba)
+        eager_on_graph(proj, ba, out, i, inner=self._gdn_core)
+        z = proj[:, core.conv_dim :].view(rows, core.num_v_heads, core.head_v_dim)
+        return _gdn_out(core, i, out, z, rows)
+
+    def _gdn_core(self, proj, ba, out, i: int) -> None:
+        """Break: the conv and the recurrence over the step's `n` rows. Writes rows `[:n]` of
+        `out` in place and zeroes rows `[n:]`. Every branch is on a host value of the step.
+
+        The context rows (the first `P`) take the fused conv + post-conv pass and the chunked
+        recurrence; a mixed step's generation rows take the verify chain under speculation
+        (`_verify_gdn`), else the decode step's conv and single-token recurrence."""
+        core = self.core
+        step = self._step
+        n = step.num_tokens
+        w = core.w
+        bound = core._bound
+        conv, ssm = bound.conv[i], bound.ssm[i]
+        mixed_qkv, _, a, b = _split_gdn(core, proj[:n], ba[:n])
         P = step.num_prefill_tokens
-        out = torch.empty(
-            [1, rows, core.num_v_heads, core.head_v_dim], dtype=x.dtype, device=x.device
-        )
         if not step.all_initial_states:
             # A context carrying nothing starts from a zeroed slot.
             reset_recurrent_state_rows(ssm, step.si_p, step.hi_p, conv)
         if step.num_decodes > 0 and self._p > 1:
-            out[0, P:rows] = _verify_gdn(
+            out[0, P:n] = _verify_gdn(
                 core,
                 i,
-                mixed_qkv[P:rows],
-                a[P:rows],
-                b[P:rows],
+                mixed_qkv[P:n],
+                a[P:n],
+                b[P:n],
                 step.si_d,
                 step.num_decodes,
                 self._p,
             )
         elif step.num_decodes > 0:
             # The generation riders: the conv step, then the single-token recurrence.
-            mq_d = mixed_qkv[P:rows]
+            mq_d = mixed_qkv[P:n]
             causal_conv1d_update(
                 mq_d, conv, w[f"l{i}_conv_w"], None, True, None, step.si_d, _PAD_SLOT_ID
             )
@@ -1110,13 +1183,13 @@ class PrefillTarget:
                 q,
                 k,
                 v,
-                a[P:rows],
-                b[P:rows],
+                a[P:n],
+                b[P:n],
                 w[f"l{i}_A_log"],
                 w[f"l{i}_dt_bias"],
                 ssm,
                 step.si_d,
-                out[0, P:rows],
+                out[0, P:n],
             )
         q, k, v, g, beta = gdn_prefill_onepass(
             mixed_qkv[:P],
@@ -1133,26 +1206,41 @@ class PrefillTarget:
         flashinfer_chunk_gated_delta_rule_q8(
             q, k, v, g, beta, ssm, step.si_p, step.qsl_long_p, step.num_prefills, out[:, :P]
         )
-        return _gdn_out(core, i, out, z, rows)
+        out[:, n:].zero_()
 
     def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None):
+        """The step `prepare` built, over the `T` activation rows the engine handed in: the
+        batch's `n` rows, or the breakable prefill CUDA graph bucket they were padded to.
+
+        **This is the body a breakable prefill CUDA graph captures**, once per bucket, and
+        replays without running this Python for every step padded to that bucket. So nothing
+        here reads the step's batch: every op is row-wise and routed by `T` alone, and what
+        depends on the batch runs in the two breaks (`_attention_core`, `_gdn_core`), each
+        writing rows `[:n]` of a fixed output allocated here and zeroing rows `[n:]`."""
         core = self.core
         step = self._step
-        rows = step.num_tokens
-        assert (input_ids if input_ids is not None else inputs_embeds).shape[0] == rows
+        rows = step.physical_tokens
+        assert (input_ids if input_ids is not None else inputs_embeds).shape[0] == rows, (
+            "the forward got other activation rows than prepare saw"
+        )
         positions = position_ids.reshape(3, -1)
         h = (
             inputs_embeds
             if inputs_embeds is not None
             else masked_embedding_gather(input_ids, core.w["embed"])
         )
+        # Scratch every layer of its kind shares; each break rewrites its whole output.
+        attn_out = torch.empty([rows, core.q_width], dtype=h.dtype, device=h.device)
+        gdn_out = torch.empty(
+            [1, rows, core.num_v_heads, core.head_v_dim], dtype=h.dtype, device=h.device
+        )
         residual = h
         x = flashinfer_gemma_rmsnorm(h, core.layers_view[0].in_norm, core.eps)
         for L in core.layers_view:
             if L.is_attn:
-                x, residual = self._attention(L, x, residual, positions)
+                x, residual = self._attention(L, x, residual, positions, attn_out)
             else:
-                x = self._gdn(L, x)
+                x = self._gdn(L, x, gdn_out)
             h, residual = _post_attention_norm(core, L, x, residual, rows)
             x = _mlp(core, L.i, h, rows)
             x, residual = _next_norm(core, L, x, residual, rows)

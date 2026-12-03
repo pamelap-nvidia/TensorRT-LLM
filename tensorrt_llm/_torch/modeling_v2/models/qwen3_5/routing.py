@@ -118,10 +118,11 @@ def _check_engine(kv_cache_quant_algo, engine: EngineChoices) -> None:
             f"a {engine.mamba_ssm_cache_dtype} recurrent-state cache; the target's Gated-DeltaNet "
             "kernels read an int8-typed pool (kv_cache_config.mamba_ssm_cache_dtype='int8')"
         )
-    if engine.prefill_cuda_graph_backend != "disabled":
+    if engine.prefill_cuda_graph_backend == "piecewise":
         raise NoTarget(
-            f"prefill_cuda_graph_backend={engine.prefill_cuda_graph_backend!r}; the target runs "
-            "steps with context rows eagerly"
+            "prefill_cuda_graph_backend='piecewise' makes the engine torch.compile the model, "
+            "which the target does not implement; 'breakable' runs the prefill step as a "
+            "breakable CUDA graph"
         )
 
 

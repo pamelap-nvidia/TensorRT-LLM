@@ -6,7 +6,10 @@ serving from concurrency 1 to 128. It claims the ModelOpt MIXED_PRECISION checkp
 attention and Gated-DeltaNet projections, NVFP4 MLP and lm_head) with an fp8 KV cache
 (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool (int16 row codes with
 fp32 row scales in an int8-typed pool, `kv_cache_config.mamba_ssm_cache_dtype='int8'`, which only a target that claims the model may
-ask for), without speculative decoding and with eager prefill steps. The vision half of the
+ask for), without speculative decoding and with prefill steps run eagerly or, under
+`prefill_cuda_graph_backend: breakable`, as breakable CUDA graphs: the row-wise work replays
+from the graph and each layer's attention core and Gated-DeltaNet recurrence run eagerly
+between its segments (`piecewise` is declined: it would torch.compile the model). The vision half of the
 composite checkpoint is not part of it: it serves text, and a request carrying images or video
 fails with an error that names `modeling_v2='off'`.
 
