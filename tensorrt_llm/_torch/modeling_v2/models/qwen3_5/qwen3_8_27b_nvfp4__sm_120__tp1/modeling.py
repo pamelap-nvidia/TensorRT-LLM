@@ -26,10 +26,10 @@ KV cache (`kv_cache_config.dtype='fp8'`) and the quantized recurrent-state pool
 (`kv_cache_config.mamba_ssm_cache_dtype='int8'`: per slot `[48, 260, 128]` int8 bytes, 128
 rows of int16 codes (two byte rows each) plus four rows of fp32 row scales), on the V2 hybrid
 cache manager; MTP-Eagle one-model speculation (the engine's MTP worker around this target,
-verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset and its
-MLP on NVFP4 copies); prefill steps run eagerly or, under `prefill_cuda_graph_backend:
-breakable`, as breakable CUDA graphs (`piecewise` would torch.compile the model, which the
-target does not implement).
+verify steps of 1 + draft_len rows per request; the drafter's lm_head over a token subset, its
+MLP on NVFP4 copies and, in its first draft pass, on one row per request); prefill steps run
+eagerly or, under `prefill_cuda_graph_backend: breakable`, as breakable CUDA graphs
+(`piecewise` would torch.compile the model, which the target does not implement).
 
 **Breakable prefill CUDA graph.** The engine captures the core's `forward` (the body, not the
 shell) once per `prefill_capture_num_tokens` bucket, pads a step with context rows up to the
@@ -51,7 +51,9 @@ wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math). A decode-
 step runs the XQA kernel built with SPEC_DEC: one CTA holds a request's 1 + draft_len rows of
 one KV head, so its KV is read once per step. A mixed step under speculation runs the same
 SPEC_DEC launch over its generation requests' verify rows, after the context FMHA over the
-context rows alone.
+context rows alone. The drafter's attention in the first draft pass of a step with context rows
+runs on the same op as a target layer's (its K/V to its own pages), in about half the time of the
+engine's fmha_v2.
 
 **The final layer of a long prefill step** (eager, at least 2048 rows, some context rows)
 runs its output gate, o_proj, post-attention norm, MLP and final norm only on the rows the
@@ -110,6 +112,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import SSMStatePoolGeometry
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _stack_state_views
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
+from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -268,6 +271,41 @@ def _step_args(md: TrtllmAttentionMetadata, num_contexts: int, num_ctx_tokens: i
     )
 
 
+def _on_manager(args: dict, md, seqs: slice | None = None) -> dict:
+    """The attention op's arguments `args` on `md`'s current KV cache manager: its page table
+    (rows `seqs` of it), pool pointers and mapping, and page size; the lengths are kept. The draft
+    loop swaps a separate draft KV cache's into the metadata (`draft_kv_cache_context`)."""
+    offsets = md.kv_cache_block_offsets
+    return dict(
+        args,
+        kv_cache_block_offsets=offsets if seqs is None else offsets[:, seqs],
+        host_kv_cache_pool_pointers=md.host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping=md.host_kv_cache_pool_mapping,
+        tokens_per_block=md.tokens_per_block,
+    )
+
+
+def _draft_pool_offset(cm, target_cm, layer: int | None, max_seq_len: int) -> int | None:
+    """The drafter attention layer's pool offset in a separate draft KV cache `cm`, when the
+    target's op reads its pages as it reads the target's (`target_cm`): the same KV dtype, no
+    sliding window, no high-precision page table; else None."""
+    offsets = getattr(cm, "layer_offsets", None)
+    if layer is None or not offsets or layer not in offsets:
+        return None
+    idx = offsets[layer]
+    if (
+        getattr(cm, "dtype", None) != getattr(target_cm, "dtype", None)
+        or getattr(cm, "mixed_precision_high_layers", None)
+        or cm.max_attention_window_vec[idx] not in (None, max_seq_len)
+    ):
+        return None
+    logger.info_once(
+        f"qwen3_5 target: drafter attention layer {layer} at pool offset {idx} of the draft KV cache",
+        key="q27_draft_attn_pool_separate",
+    )
+    return idx
+
+
 class _Bound(NamedTuple):
     """One KV cache manager's views: attention pool offsets by layer and the GDN pools."""
 
@@ -391,6 +429,9 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         self.events = (torch.cuda.Event(), torch.cuda.Event())
 
         self._bound: _Bound | None = None
+        # The drafter's attention layer (`_build_drafter`): its first draft pass of a step with
+        # context rows runs on this target's op (`PrefillTarget.draft_attention`).
+        self.draft_attn_layer: int | None = None
         self._binds = 0
         self._replay_all = None  # (A_log, dt_bias, pools, saved) stacked by GDN layer
         self._prefill: PrefillTarget | None = None
@@ -449,6 +490,14 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
         )
         self._binds += 1
         pool_idx = {i: cm.layer_offsets[i] for i in self.attn_layers}
+        draft = self.draft_attn_layer
+        if draft is not None and draft in cm.layer_offsets:
+            # The drafter's pages, when they are in this manager (no separate draft cache).
+            pool_idx[draft] = cm.layer_offsets[draft]
+            logger.info_once(
+                f"qwen3_5 target: drafter attention layer {draft} at pool offset {pool_idx[draft]}",
+                key="q27_draft_attn_pool",
+            )
         windows = cm.max_attention_window_vec
         assert {windows[off] for off in pool_idx.values()} <= {None, md.max_seq_len}, (
             "a sliding window is not implemented here"
@@ -601,6 +650,12 @@ class Qwen3827BTp1ModelingV2(DecoderModel):
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
+
+    def draft_attention(self, qkv: torch.Tensor, attn_metadata) -> torch.Tensor | None:
+        """`PrefillTarget.draft_attention`; None before the weights are loaded."""
+        if self._prefill is None:
+            return None
+        return self._prefill.draft_attention(qkv, attn_metadata)
 
     def begin_step(
         self,
@@ -1154,24 +1209,95 @@ class PrefillTarget:
             **step.attn,
         )
         if v is not None:
-            p = self._p
-            if "sequence_length_x" not in v:
-                # Once per step, on the device lengths the forward sees.
-                v["sequence_length_x"], v["kv_cache_block_offsets_x"] = verify_rows_x(
-                    v["sequence_length"], v["kv_cache_block_offsets"], p
-                )
-            attention_sm120_verify(
-                qkv[c:n],
-                attn_out[c:n],
-                q_seq_len=p,
-                layer_idx=core._bound.pool_idx[i],
-                kv_scale_orig_quant=core.kv_scale_orig_quant,
-                kv_scale_quant_orig=core.kv_scale_quant_orig,
-                buffers=core._bound.attn_buffers,
-                q_scaling=_Q_SCALING,
-                **v,
-            )
+            self._verify_attention(qkv[c:n], attn_out[c:n], core._bound.pool_idx[i])
         attn_out[n:].zero_()
+
+    def _verify_attention(self, qkv, out, layer_idx: int, v: dict | None = None) -> None:
+        """The verify step's SPEC_DEC launch over a mixed step's chains (`v`, by default
+        `step.verify`) into `out`, for the attention layer at pool offset `layer_idx`."""
+        core = self.core
+        v = self._step.verify if v is None else v
+        p = self._p
+        if "sequence_length_x" not in v:
+            # Once per step, on the device lengths the forward sees.
+            v["sequence_length_x"], v["kv_cache_block_offsets_x"] = verify_rows_x(
+                v["sequence_length"], v["kv_cache_block_offsets"], p
+            )
+        attention_sm120_verify(
+            qkv,
+            out,
+            q_seq_len=p,
+            layer_idx=layer_idx,
+            kv_scale_orig_quant=core.kv_scale_orig_quant,
+            kv_scale_quant_orig=core.kv_scale_quant_orig,
+            buffers=core._bound.attn_buffers,
+            q_scaling=_Q_SCALING,
+            **v,
+        )
+
+    def draft_attention(self, qkv: torch.Tensor, md) -> torch.Tensor | None:
+        """The drafter's attention in the first draft pass of this step, on this target's op:
+        `[n, q_width]` from the fused `[Q | K | V]` rows `qkv` `[n, q_width + 2 * kv_width]` its
+        prologue wrote (gemma q/k norms and MRoPE applied, as `qkv_gemma_rmsnorm_rope_gate`
+        does). Every row's K/V goes to the drafter's pages and the context FMHA runs over the
+        contexts, as in the target's layers; a mixed step's chains take the verify step's
+        SPEC_DEC launch. Draft step 0 sees the target's batch unchanged, so the step `prepare`
+        built applies: on the target's KV cache, or on a separate draft KV cache, whose page
+        table, pools and page size the draft loop swaps into `md` (`draft_kv_cache_context`).
+        None where it does not: not this step's prefill (a decode step), drafter pages this op
+        does not read, other rows, or under a breakable CUDA graph."""
+        core = self.core
+        step = self._step
+        bound = core._bound
+        if (
+            step is None
+            or bound is None
+            or md.num_contexts == 0
+            or md.num_contexts != step.num_prefills
+            or tuple(qkv.shape) != (step.num_tokens, core.q_width + 2 * core.kv_width)
+            or not qkv.is_contiguous()
+            or is_in_breakable_cuda_graph()
+        ):
+            return None
+        layer = core.draft_attn_layer
+        cm = md.kv_cache_manager
+        separate = cm is not bound.cm
+        if separate:
+            idx = _draft_pool_offset(cm, bound.cm, layer, md.max_seq_len)
+        else:
+            idx = bound.pool_idx.get(layer)
+        if idx is None:
+            return None
+        attn, v = step.attn, step.verify
+        if separate:
+            c = step.num_prefills
+            attn = _on_manager(attn, md, None if v is None else slice(0, c))
+            if v is not None:
+                # Not the target's per-row page table: `_verify_attention` builds the drafter's.
+                v = {k: t for k, t in v.items() if not k.endswith("_x")}
+                v = _on_manager(v, md, slice(c, c + step.num_decodes))
+        n = step.num_tokens
+        c = n if v is None else step.num_prefill_tokens
+        out = torch.empty((n, core.q_width), dtype=qkv.dtype, device=qkv.device)
+        attention_sm120(
+            qkv[:c],
+            out[:c],
+            layer_idx=idx,
+            kv_scale_orig_quant=core.kv_scale_orig_quant,
+            kv_scale_quant_orig=core.kv_scale_quant_orig,
+            buffers=bound.attn_buffers,
+            q_scaling=_Q_SCALING,
+            # Every row, though this pass reads one per request: the op skips the leading q-tiles
+            # only where splitting the last one saves a whole wave (never for a lone 8K chunk);
+            # elsewhere the flag only trades its TMA kernel for the fmha_v2-derived one (8.0 vs
+            # 10.2 ms at a 24K prefix on RTX PRO 6000).
+            skip_leading_q_tiles=False,
+            shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
+            **attn,
+        )
+        if v is not None:
+            self._verify_attention(qkv[c:n], out[c:n], idx, v)
+        return out
 
     def _gdn(self, L: _Layer, x, out):
         """One Gated-DeltaNet layer over the `T` rows. The input projections and the
@@ -1546,6 +1672,9 @@ _DRAFT_VOCAB_ENV = "TRTLLM_Q27_DRAFT_VOCAB"
 #: 4 lanes); every linear loses 5-7% acceptance at long context.
 _DRAFT_NVFP4_ENV = "TRTLLM_Q27_DRAFT_NVFP4"
 _DRAFT_NVFP4_DEFAULT = "mlp"
+#: The drafter's attention in the first draft pass of a step with context rows: unset or
+#: "target", the target's op (`PrefillTarget.draft_attention`); "engine", the engine's backend.
+_DRAFT_ATTN_ENV = "TRTLLM_Q27_DRAFT_ATTN"
 #: The CUDA-core NVFP4 GEMV's rows and K values (`nvfp4W4a16Gemv.cu`); Marlin W4A16 otherwise.
 _GEMV_MAX_ROWS = 4
 _GEMV_K = (5120, 6144)
@@ -1587,6 +1716,72 @@ class _Nvfp4Proj:
         else:
             y = _marlin(self.mw, x, rows, launch_hint=0)
         return y.reshape(*shape[:-1], self.n)
+
+
+class _PickRowsMTPLayer:
+    """Mixin for the built-in MTP layer: the draft loop's step-0 row pick
+    (`speculative/interface.py` `draft_layer_picks_rows`). Given ``pick_rows`` (one row per
+    request: a context's last prompt row, a generation request's last accepted row), the
+    attention still runs on every row (the draft K/V of each) and the MLP and final norm on the
+    picked rows only, returned compact in request order: the layer's own ``kept_rows``, gathered
+    after its post-attention norm. A prompt chunk's draft pass then runs its MLP on one row
+    instead of the chunk's (an 8K chunk: ~12 ms of W4A16 Marlin on RTX PRO 6000).
+    ``TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1`` runs every row again. With ``_q27_step0_attention``
+    set (`_DRAFT_ATTN_ENV`), the picked pass hands it to the attention (`_TargetAttentionDraft`)."""
+
+    supports_pick_rows = True
+    _suffix = "PickRows"
+    #: The target core's `draft_attention`, or None (the engine's attention backend).
+    _q27_step0_attention = None
+
+    def forward(self, *args, pick_rows: torch.Tensor | None = None, **kwargs):
+        if pick_rows is None:
+            return super().forward(*args, **kwargs)
+        assert kwargs.get("kept_rows") is None, "the draft loop passes pick_rows or kept_rows"
+        kwargs["kept_rows"] = DraftKeptRows(pick_rows, None, compact=True)
+        attn = self.self_attn
+        attn._q27_attention = self._q27_step0_attention
+        try:
+            return super().forward(*args, **kwargs)
+        finally:
+            attn._q27_attention = None
+
+
+class _TargetAttentionDraft:
+    """Mixin for the drafter's attention module: while its layer's picked pass sets
+    ``_q27_attention`` (`_PickRowsMTPLayer`), the backend call on the fused ``[Q | K | V]``
+    rows goes to it (the target's `draft_attention`, on the target's TMA prompt kernel: on RTX PRO
+    6000 the engine's fmha_v2 over an 8K chunk took 2.4 ms at prefix 0 and 15.6 ms at 24K, about
+    twice a target layer). Where it returns None, and on every other pass, the engine's backend
+    runs; the output gate and o_proj stay the module's."""
+
+    _suffix = "OnTarget"
+    _q27_attention = None
+
+    def forward_impl(self, q, k, v, attn_metadata, *args, output_gate=None, **kwargs):
+        run = self._q27_attention
+        out = run(q, attn_metadata) if run is not None and k is None and v is None else None
+        if out is None:
+            return super().forward_impl(
+                q, k, v, attn_metadata, *args, output_gate=output_gate, **kwargs
+            )
+        return out if output_gate is None else self.apply_output_gate(out, output_gate)
+
+
+_MIXED_CLASSES: dict[tuple[type, type], type] = {}
+
+
+def _with_mixin(mixin: type, cls: type) -> type:
+    """``cls`` with ``mixin`` in front (one class per pair), to re-class an engine module."""
+    sub = _MIXED_CLASSES.get((mixin, cls))
+    if sub is None:
+        sub = type(
+            cls.__name__ + mixin._suffix,
+            (mixin, cls),
+            {"__module__": __name__, "__doc__": mixin.__doc__},
+        )
+        _MIXED_CLASSES[(mixin, cls)] = sub
+    return sub
 
 
 class _DraftLMHead(nn.Module):
@@ -1742,6 +1937,15 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
         self.draft_model = MTPForCausalLM(
             mtp_config, text.num_hidden_layers, self.lm_head, self.model
         )
+        on_target = os.environ.get(_DRAFT_ATTN_ENV, "target") != "engine"
+        for layer in self.draft_model.mtp_layers:
+            # Before the worker resolves its row pick (on the first draft pass).
+            layer.__class__ = _with_mixin(_PickRowsMTPLayer, type(layer))
+            if on_target:
+                attn = layer.self_attn
+                attn.__class__ = _with_mixin(_TargetAttentionDraft, type(attn))
+                self.model.draft_attn_layer = attn.layer_idx
+                layer._q27_step0_attention = self.model.draft_attention
         self.epilogue.append(self.draft_model)
         self.spec_worker = get_spec_worker(
             spec_config,

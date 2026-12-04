@@ -30,6 +30,12 @@ batches that hold a chunk under 64 rows next to other sequences, and
 kernel built with SPEC_DEC (`xqaSpecDecSm120.cu`), which reads a request's KV once for its
 1 + draft_len rows; a mixed step's prompt attention then sees the contexts alone
 (`TRTLLM_Q27_MIXED_VERIFY_ATTN=fmha` runs the chains through it as short contexts instead).
+The MTP drafter's first draft pass of a step keeps one row per request (a context's last, a
+generation request's last accepted): its MLP and final norm run on those rows only (the draft
+loop's row pick; `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` runs every row), and in a step with
+context rows its attention runs on this op as a target layer's does, on the drafter's own KV
+cache when it has one (`TRTLLM_Q27_DRAFT_ATTN=engine` keeps the engine's fmha_v2, about twice the
+time).
 
 Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 
@@ -41,6 +47,7 @@ Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 | context softmax | `expf` | base-2 `ex2.approx` |
 | shared-prefix decode | each request's KV walked alone | one prefix pass over all requests (FP8 Q/P), each suffix alone |
 | final layer of a long prefill step | every row | gate, o_proj, MLP and final norm on the read rows only |
+| MTP drafter's first pass with context rows | every row | MLP and final norm on one row per request |
 
 The FP8 to NVFP4 requantization is lossy and is on whenever the target claims the deployment;
 SciCode scores 45.04 against 46.15 for the built-in path (bf16 recurrent state, otherwise the same settings). `modeling_v2='off'`

@@ -6,8 +6,17 @@
   within the two kernels' bf16 rounding, with the same argmax, at the drafter's row counts (GEMV <= 4 rows,
   Marlin above);
 * `_Nvfp4Proj(_bf16_to_nvfp4_values(W))` matches ``x @ W.T`` within NVFP4's error band at the MTP layer's
-  projection shapes (GEMV-capable K and Marlin-only K).
+  projection shapes (GEMV-capable K and Marlin-only K);
+* the drafter's MTP layer class takes the draft loop's step-0 ``pick_rows`` and hands them to the built-in
+  layer as compact ``kept_rows`` (the rows it returns are the picked rows of the full output), and on that
+  pass only its attention's backend call goes to the target's ``draft_attention`` (the engine's backend
+  where that returns None), with the module's output gate applied after either;
+* on a separate draft KV cache that attention reads the drafter's pool offset and the page table, pools and
+  page size the draft loop swapped into the metadata, with the step's lengths, and declines pages the target's
+  op does not read.
 """
+
+import inspect
 
 import pytest
 import torch
@@ -74,3 +83,159 @@ def test_nvfp4_proj_matches_bf16(n, k, rows):
     out = proj(x).float()
     rel = ((out - ref).norm() / ref.norm()).item()
     assert rel < 0.12, rel  # NVFP4 (E2M1, 16-element E4M3 block scales) on Gaussian weights: ~0.09
+
+
+class _Attention(torch.nn.Module):
+    """Stands in for the drafter's attention module: `forward_impl` is the backend call on the fused rows
+    (here a per-row map that records its calls), `apply_output_gate` multiplies by the gate."""
+
+    def __init__(self):
+        super().__init__()
+        self.backend_calls = 0
+
+    def forward_impl(self, q, k, v, attn_metadata, *args, output_gate=None, **kwargs):
+        self.backend_calls += 1
+        out = q[:, :4] * 3
+        return out if output_gate is None else self.apply_output_gate(out, output_gate)
+
+    def apply_output_gate(self, out, gate):
+        return out * gate
+
+    def forward(self, x, attn_metadata=None, gate=None):
+        return self.forward_impl(x, None, None, attn_metadata, None, output_gate=gate)
+
+
+class _RowwiseLayer(torch.nn.Module):
+    """Stands in for the built-in MTP layer: every row through its attention and a per-row map,
+    ``kept_rows`` as Qwen3NextMTP.forward takes them (compact: only those rows, in their order)."""
+
+    def __init__(self):
+        super().__init__()
+        self.self_attn = _Attention()
+
+    def forward(self, x, kept_rows=None, attn_metadata=None, gate=None, **kwargs):
+        y = self.self_attn(x, attn_metadata, gate) * 2 + 1
+        if kept_rows is None:
+            return y
+        assert kept_rows.compact and kept_rows.all_rank_counts is None
+        return y.index_select(0, kept_rows.ids)
+
+
+def test_draft_layer_picks_rows(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextMTP
+    from tensorrt_llm._torch.speculative.interface import (
+        DISABLE_DRAFT_ROW_PICK_ENV_VAR,
+        draft_layer_picks_rows,
+    )
+
+    # The built-in layer still takes kept_rows, and the pick class puts its forward first.
+    assert "kept_rows" in inspect.signature(Qwen3NextMTP.forward).parameters
+    builtin = M._with_mixin(M._PickRowsMTPLayer, Qwen3NextMTP)
+    assert M._with_mixin(M._PickRowsMTPLayer, Qwen3NextMTP) is builtin
+    assert issubclass(builtin, Qwen3NextMTP) and builtin.__name__ == "Qwen3NextMTPPickRows"
+    assert builtin.forward is M._PickRowsMTPLayer.forward and builtin.supports_pick_rows
+
+    layer = _RowwiseLayer()
+    assert not draft_layer_picks_rows(layer)
+    layer.__class__ = M._with_mixin(M._PickRowsMTPLayer, _RowwiseLayer)
+    assert draft_layer_picks_rows(layer)
+    monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "1")
+    assert not draft_layer_picks_rows(layer)
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR)
+
+    x = torch.randn(37, 16, device=DEV)
+    full = layer(x)
+    # A context's last row, then two generation requests' last accepted rows.
+    ids = torch.tensor([29, 31, 36], device=DEV, dtype=torch.long)
+    torch.testing.assert_close(layer(x, pick_rows=ids), full[ids], rtol=0, atol=0)
+    with pytest.raises(AssertionError):
+        layer(x, pick_rows=ids, kept_rows=object())
+
+
+def test_draft_attention_on_target():
+    from tensorrt_llm._torch.attention.attention import Attention
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextAttention
+
+    # The built-in attention still has the backend call this mixin overrides (Qwen3NextAttention
+    # passes the gate on to Attention.forward_impl).
+    assert issubclass(Qwen3NextAttention, Attention)
+    assert "output_gate" in inspect.signature(Attention.forward_impl).parameters
+    assert M._with_mixin(M._TargetAttentionDraft, Qwen3NextAttention).__name__ == (
+        "Qwen3NextAttentionOnTarget"
+    )
+
+    layer = _RowwiseLayer()
+    layer.__class__ = M._with_mixin(M._PickRowsMTPLayer, _RowwiseLayer)
+    attn = layer.self_attn
+    attn.__class__ = M._with_mixin(M._TargetAttentionDraft, _Attention)
+    seen = []
+
+    def target(qkv, md):
+        seen.append((qkv.shape[0], md))
+        return None if md == "decode" else qkv[:, :4] * 3 + 0.5
+
+    layer._q27_step0_attention = target
+    x = torch.randn(9, 8, device=DEV)
+    gate = torch.rand(9, 4, device=DEV)
+    ids = torch.tensor([4, 8], device=DEV, dtype=torch.long)
+    engine = (x[:, :4] * 3 * gate) * 2 + 1
+    on_target = ((x[:, :4] * 3 + 0.5) * gate) * 2 + 1
+    # A picked pass of a prefill step: the target's attention, then the module's gate.
+    torch.testing.assert_close(
+        layer(x, pick_rows=ids, attn_metadata="prefill", gate=gate), on_target[ids]
+    )
+    assert attn.backend_calls == 0 and seen == [(9, "prefill")]
+    # The target declines (a decode step): the engine's backend.
+    torch.testing.assert_close(
+        layer(x, pick_rows=ids, attn_metadata="decode", gate=gate), engine[ids]
+    )
+    assert attn.backend_calls == 1
+    # Not a picked pass (draft steps 1+, or the pick off): the engine's backend, the hook untouched.
+    torch.testing.assert_close(layer(x, attn_metadata="prefill", gate=gate), engine)
+    assert attn.backend_calls == 2 and len(seen) == 2 and attn._q27_attention is None
+
+
+def test_draft_attention_args_on_draft_cache():
+    class _Manager:
+        def __init__(self, offsets, dtype="fp8", window=None, high=None):
+            self.layer_offsets = offsets
+            self.dtype = dtype
+            self.max_attention_window_vec = [window] * (max(offsets.values()) + 1)
+            self.mixed_precision_high_layers = high
+
+    target = _Manager({3: 0, 7: 1})
+    assert M._draft_pool_offset(_Manager({64: 0}), target, 64, 4096) == 0
+    assert M._draft_pool_offset(_Manager({64: 0}, window=4096), target, 64, 4096) == 0
+    # Not the drafter's layer, no drafter layer, or pages the target's op does not read.
+    assert M._draft_pool_offset(_Manager({64: 0}), target, 7, 4096) is None
+    assert M._draft_pool_offset(_Manager({64: 0}), target, None, 4096) is None
+    assert M._draft_pool_offset(_Manager({64: 0}, dtype="bf16"), target, 64, 4096) is None
+    assert M._draft_pool_offset(_Manager({64: 0}, window=1024), target, 64, 4096) is None
+    assert M._draft_pool_offset(_Manager({64: 0}, high=[64]), target, 64, 4096) is None
+
+    class _Metadata:  # after the draft loop's swap (`draft_kv_cache_context`)
+        kv_cache_block_offsets = torch.arange(2 * 5 * 2 * 3).reshape(2, 5, 2, 3)
+        host_kv_cache_pool_pointers = torch.tensor([[11, 12]])
+        host_kv_cache_pool_mapping = torch.tensor([[0, 0]])
+        tokens_per_block = 32
+
+    md = _Metadata()
+    lens = torch.tensor([7, 9, 4])
+    args = dict(
+        num_contexts=2,
+        sequence_length=lens,
+        kv_cache_block_offsets=None,
+        host_kv_cache_pool_pointers=None,
+        host_kv_cache_pool_mapping=None,
+        tokens_per_block=64,
+    )
+    full = M._on_manager(args, md)
+    assert full["kv_cache_block_offsets"] is md.kv_cache_block_offsets
+    assert full["host_kv_cache_pool_pointers"] is md.host_kv_cache_pool_pointers
+    assert full["host_kv_cache_pool_mapping"] is md.host_kv_cache_pool_mapping
+    assert full["tokens_per_block"] == 32
+    assert full["sequence_length"] is lens and full["num_contexts"] == 2
+    gen = M._on_manager(args, md, slice(2, 5))
+    torch.testing.assert_close(gen["kv_cache_block_offsets"], md.kv_cache_block_offsets[:, 2:5])
+    # The step's own arguments stay the target's.
+    assert args["kv_cache_block_offsets"] is None and args["tokens_per_block"] == 64
