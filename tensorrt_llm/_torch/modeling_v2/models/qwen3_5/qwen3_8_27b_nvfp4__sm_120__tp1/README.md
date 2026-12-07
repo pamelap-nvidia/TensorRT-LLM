@@ -32,10 +32,12 @@ kernel built with SPEC_DEC (`xqaSpecDecSm120.cu`), which reads a request's KV on
 (`TRTLLM_Q27_MIXED_VERIFY_ATTN=fmha` runs the chains through it as short contexts instead).
 The MTP drafter's first draft pass of a step keeps one row per request (a context's last, a
 generation request's last accepted): its MLP and final norm run on those rows only (the draft
-loop's row pick; `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` runs every row), and in a step with
-context rows its attention runs on this op as a target layer's does, on the drafter's own KV
-cache when it has one (`TRTLLM_Q27_DRAFT_ATTN=engine` keeps the engine's fmha_v2, about twice the
-time).
+loop's row pick; `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` runs every row), and its attention runs on
+this op as a target layer's does, on the drafter's own KV cache when it has one: the context FMHA
+in a step with context rows (the engine's fmha_v2 takes about twice the time), the verify step's
+SPEC_DEC launch in a decode step (the engine's XQA tiles the 4 x 6 rows of a KV head in two
+16-row blocks). `TRTLLM_Q27_DRAFT_ATTN=prefill` keeps the engine's attention on decode steps,
+`TRTLLM_Q27_DRAFT_ATTN=engine` on every step.
 
 Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 

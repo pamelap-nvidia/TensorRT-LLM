@@ -13,7 +13,11 @@
   where that returns None), with the module's output gate applied after either;
 * on a separate draft KV cache that attention reads the drafter's pool offset and the page table, pools and
   page size the draft loop swapped into the metadata, with the step's lengths, and declines pages the target's
-  op does not read.
+  op does not read;
+* on a decode step, draft step 0's attention takes the verify step's SPEC_DEC launch with the step's lengths
+  and per-row lengths, on the drafter's page table, pools and page size when it has its own cache (the
+  per-row table rebuilt from it), and declines where that launch does not apply; the target core sends
+  draft step 0 to the step's target.
 """
 
 import inspect
@@ -239,3 +243,130 @@ def test_draft_attention_args_on_draft_cache():
     torch.testing.assert_close(gen["kv_cache_block_offsets"], md.kv_cache_block_offsets[:, 2:5])
     # The step's own arguments stay the target's.
     assert args["kv_cache_block_offsets"] is None and args["tokens_per_block"] == 64
+
+
+def test_draft_attention_on_decode_step(monkeypatch):
+    calls = []
+    monkeypatch.setattr(M, "attention_sm120_verify", lambda qkv, out, **kw: calls.append(kw))
+    monkeypatch.setattr(M, "_VERIFY_ATTN", "specdec")
+
+    class _Manager:
+        def __init__(self, dtype="fp8"):
+            self.layer_offsets = {64: 0}
+            self.dtype = dtype
+            self.max_attention_window_vec = [None]
+            self.mixed_precision_high_layers = None
+
+    class _Bound:
+        cm = _Manager()
+        pool_idx = {3: 0, 7: 1, 64: 2}
+        attn_buffers = "buffers"
+
+    class _Core:
+        _bound = _Bound()
+        draft_attn_layer = 64
+        q_width, kv_width = 12, 4
+        kv_scale_orig_quant = kv_scale_quant_orig = "unit"
+
+    class _Metadata:
+        def __init__(self, cm, offsets, pointers, num_contexts=0):
+            self.num_contexts = num_contexts
+            self.max_seq_len = 4096
+            self.kv_cache_manager = cm
+            self.kv_cache_block_offsets = offsets
+            self.host_kv_cache_pool_pointers = pointers
+            self.host_kv_cache_pool_mapping = torch.tensor([[0, 0]])
+            self.tokens_per_block = 32
+
+    # A decode step of 2 requests (padded to 3), 4 verify rows each, as `prepare` and `forward` leave it.
+    p, n = 4, 3
+    rows = n * p
+    lens = torch.tensor([30, 41, 1], dtype=torch.int32)
+    target_offsets = torch.arange(1 * 5 * 2 * 4).reshape(1, 5, 2, 4)
+    dt = M.DecodeTarget(_Core())
+    dt._draft_on_target = True
+    dt._p, dt._rows = p, rows
+    dt._attn = dict(
+        num_contexts=0,
+        num_ctx_tokens=0,
+        sequence_length=lens,
+        host_past_key_value_lengths=lens.clone(),
+        kv_cache_block_offsets=target_offsets,
+        host_kv_cache_pool_pointers=torch.tensor([[1, 2]]),
+        host_kv_cache_pool_mapping=torch.tensor([[0, 0]]),
+        tokens_per_block=32,
+        max_seq_len=4096,
+    )
+    seq_x, offsets_x = M.verify_rows_x(lens, target_offsets[:, :n], p)
+    dt._attn_x = dict(dt._attn, sequence_length=seq_x, kv_cache_block_offsets=offsets_x)
+    qkv = torch.randn(rows, 12 + 2 * 4)
+    shared = _Metadata(_Bound.cm, target_offsets, torch.tensor([[1, 2]]))
+
+    # The drafter's layer in the target's cache: the verify step's launch as the target's layers run it.
+    out = dt.draft_attention(qkv, shared)
+    assert out.shape == (rows, 12) and len(calls) == 1
+    kw = calls[-1]
+    assert kw["q_seq_len"] == p and kw["layer_idx"] == 2 and kw["buffers"] == "buffers"
+    assert kw["sequence_length"] is lens and kw["sequence_length_x"] is seq_x
+    assert (
+        kw["kv_cache_block_offsets"] is target_offsets
+        and kw["kv_cache_block_offsets_x"] is offsets_x
+    )
+    assert kw["host_kv_cache_pool_pointers"] is dt._attn["host_kv_cache_pool_pointers"]
+
+    # A separate draft KV cache (swapped into the metadata): its pool offset, page table, pools and page
+    # size, the per-row table rebuilt from its rows; the step's lengths and per-row lengths.
+    draft_offsets = 1000 + torch.arange(1 * 5 * 2 * 4).reshape(1, 5, 2, 4)
+    draft = _Metadata(_Manager(), draft_offsets, torch.tensor([[7, 8]]))
+    out = dt.draft_attention(qkv, draft)
+    assert out.shape == (rows, 12) and len(calls) == 2
+    kw = calls[-1]
+    assert kw["layer_idx"] == 0
+    assert kw["kv_cache_block_offsets"] is draft_offsets
+    torch.testing.assert_close(
+        kw["kv_cache_block_offsets_x"], draft_offsets[:, :n].repeat_interleave(p, dim=1)
+    )
+    torch.testing.assert_close(kw["kv_cache_block_offsets_x"][:, 4], draft_offsets[:, 1])
+    assert kw["host_kv_cache_pool_pointers"] is draft.host_kv_cache_pool_pointers
+    assert kw["host_kv_cache_pool_mapping"] is draft.host_kv_cache_pool_mapping
+    assert kw["sequence_length"] is lens and kw["sequence_length_x"] is seq_x
+    assert kw["host_past_key_value_lengths"] is dt._attn["host_past_key_value_lengths"]
+    # The step's own arguments stay the target's.
+    assert dt._attn["kv_cache_block_offsets"] is target_offsets
+
+    # Declines: the engine's backend runs.
+    assert dt.draft_attention(qkv[:-1], draft) is None  # other rows
+    assert dt.draft_attention(qkv.t().contiguous().t(), draft) is None  # not contiguous
+    assert (
+        dt.draft_attention(qkv, _Metadata(_Manager(), draft_offsets, None, num_contexts=1)) is None
+    )
+    assert dt.draft_attention(qkv, _Metadata(_Manager("bf16"), draft_offsets, None)) is None
+    dt._p = 1
+    assert dt.draft_attention(qkv, draft) is None  # no verify rows
+    dt._p = p
+    dt._draft_on_target = False  # TRTLLM_Q27_DRAFT_ATTN=prefill
+    assert dt.draft_attention(qkv, draft) is None
+    dt._draft_on_target = True
+    monkeypatch.setattr(M, "_VERIFY_ATTN", "copies")
+    assert dt.draft_attention(qkv, draft) is None
+    assert len(calls) == 2
+    assert M._DRAFT_ATTN_MODES == ("target", "prefill", "engine")
+
+    # The core sends draft step 0 to the step's target.
+    seen = []
+
+    class _Target:
+        def __init__(self, name):
+            self.name = name
+
+        def draft_attention(self, qkv, md):
+            seen.append(self.name)
+            return self.name
+
+    core = M.Qwen3827BTp1ModelingV2.__new__(M.Qwen3827BTp1ModelingV2)
+    core.__dict__.update(_prefill=_Target("prefill"), _decode=_Target("decode"))
+    assert core.draft_attention(qkv, _Metadata(None, None, None, num_contexts=0)) == "decode"
+    assert core.draft_attention(qkv, _Metadata(None, None, None, num_contexts=2)) == "prefill"
+    core.__dict__.update(_decode=None)
+    assert core.draft_attention(qkv, _Metadata(None, None, None)) is None
+    assert seen == ["decode", "prefill"]
