@@ -17,7 +17,10 @@ q/k norms applied) and, for one engine step:
 ``attention_sm120_verify`` is the MTP verify step's: each request's ``p`` draft-chain rows
 appended as single-token sequences, then one XQA launch built with SPEC_DEC
 (``csrc/xqaSpecDecSm120.cu``) that attends a request's ``p`` rows together, so its KV is read
-once per request instead of once per row. ``verify_rows_x`` derives its per-row arguments from
+once per request instead of once per row. Its KV split count follows the (padded) batch: one
+CTA wave while that splits each request at least 8 ways (a batch of up to 5), else 4 waves, so
+one long context does not bound the call (``TRTLLM_Q27_VERIFY_SPLIT`` overrides it: ``wave``,
+``w<k>``, ``min<k>`` or ``<k>``). ``verify_rows_x`` derives its per-row arguments from
 the per-request ones. A mixed step (contexts beside verify chains) makes two calls over the
 same step: ``attention_sm120`` over the context rows and the contexts' slices of the step's
 arrays, then ``attention_sm120_verify`` over the chains and the generation requests' slices

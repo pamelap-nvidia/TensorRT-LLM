@@ -49,12 +49,14 @@ split, and on the final layer of a prefill step the leading q-tiles skipped when
 context's last row is read) and its XQA decode kernel (multi-block count capped at one CTA
 wave, shared-prefix (cascade) pass from batch 8 with FP8 prefix math). A decode-graph verify
 step runs the XQA kernel built with SPEC_DEC: one CTA holds a request's 1 + draft_len rows of
-one KV head, so its KV is read once per step. A mixed step under speculation runs the same
-SPEC_DEC launch over its generation requests' verify rows, after the context FMHA over the
-context rows alone. The drafter's attention in its first draft pass runs on the same op as a
-target layer's (its K/V to its own pages): the context FMHA on a step with context rows, in about
-half the time of the engine's fmha_v2, and the verify step's SPEC_DEC launch on a decode step,
-where the engine's XQA tiles the 4 x 6 rows of a KV head in two 16-row blocks.
+one KV head, so its KV is read once per step. Once one CTA wave would split a request's KV
+fewer than 8 ways (a batch above 5), the launch splits it over 4 waves instead, so that one long
+context does not bound the call. A mixed step under speculation runs the same SPEC_DEC launch
+over its generation requests' verify rows, after the context FMHA over the context rows alone.
+The drafter's attention in its first draft pass runs on the same op as a target layer's (its K/V
+to its own pages): the context FMHA on a step with context rows, in about half the time of the
+engine's fmha_v2, and the verify step's SPEC_DEC launch on a decode step, where the engine's XQA
+tiles the 4 x 6 rows of a KV head in two 16-row blocks.
 
 **The final layer of a long prefill step** (eager, at least 2048 rows, some context rows)
 runs its output gate, o_proj, post-attention norm, MLP and final norm only on the rows the

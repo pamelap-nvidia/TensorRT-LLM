@@ -42,8 +42,12 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <utility>
 
 using torch::Tensor;
 namespace tk = tensorrt_llm::kernels;
@@ -109,6 +113,80 @@ int hostMax(Tensor const& t, int64_t lo, int64_t hi)
 {
     auto const* p = t.data_ptr<int32_t>();
     return *std::max_element(p + lo, p + hi);
+}
+
+// TRTLLM_Q27_VERIFY_SPLIT when it is unset or empty.
+constexpr char const* kDefaultVerifySplit = "auto";
+// "auto": one CTA wave while that splits each request's KV at least kAutoMinSplits ways (batch <= 5 on 188 SMs), else
+// kAutoWaves waves. With AgentX's uneven contexts a one-wave split leaves each call bound by the longest request (1 or
+// 2 splits from a batch of 16); 4 waves cut one layer's verify attention on AgentX-like lengths to 0.53-0.88x at graph
+// batches 8-32 and cost uniform lengths 0.5-7%, while more splits than one wave slow batches of 1-2 (P13, 2026-12-07).
+constexpr int kAutoMinSplits = 8;
+constexpr int kAutoWaves = 4;
+
+// TRTLLM_Q27_VERIFY_SPLIT (read once): "auto" (the default, above); "wave", one CTA wave (SMs / (batch x KV heads)
+// splits); "w<k>", k waves; "min<k>", one wave but at least k splits; "<k>", k splits. Returns (kind, k) with kind
+// 'a' (auto), 'w' (waves), 'm' (at least) or 'n' (fixed).
+std::pair<char, int> const& verifySplitSetting()
+{
+    static std::pair<char, int> const setting = []
+    {
+        char const* e = std::getenv("TRTLLM_Q27_VERIFY_SPLIT");
+        std::string const v = e != nullptr && *e != '\0' ? e : kDefaultVerifySplit;
+        if (v == "auto")
+        {
+            return std::make_pair('a', 0);
+        }
+        if (v == "wave")
+        {
+            return std::make_pair('w', 1);
+        }
+        char kind = 'n';
+        std::string digits = v;
+        if (v.rfind("min", 0) == 0)
+        {
+            kind = 'm';
+            digits = v.substr(3);
+        }
+        else if (v[0] == 'w')
+        {
+            kind = 'w';
+            digits = v.substr(1);
+        }
+        bool const ok = !digits.empty() && digits.size() <= 4
+            && std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c) != 0; })
+            && std::stoi(digits) >= 1;
+        TORCH_CHECK(
+            ok, "TRTLLM_Q27_VERIFY_SPLIT=", v, ": expected auto, wave, w<k>, min<k> or <k> with 1 <= k <= 9999");
+        return std::make_pair(kind, std::stoi(digits));
+    }();
+    return setting;
+}
+
+// The verify launch's KV split count per (request, KV head). A decode CUDA graph freezes the launch, so the count
+// follows the (padded) batch alone; splits past a short KV find no tile and merge as empty. The last CTA of a
+// (request, KV head) to finish does the merge, so the CTAs need not be co-resident and more than one wave is fine.
+// Capped by the sub-sequences the multi-block scratch holds.
+int verifyMultiBlock(int n, int sms)
+{
+    auto const [kind, k] = verifySplitSetting();
+    int const seqs = n * static_cast<int>(kernels::kXqaSm120KvHeads);
+    int const oneWave = std::max(1, sms / seqs);
+    int mb = k;
+    if (kind == 'a')
+    {
+        mb = oneWave >= kAutoMinSplits ? oneWave : kAutoWaves * sms / seqs;
+    }
+    else if (kind == 'w')
+    {
+        mb = k * sms / seqs;
+    }
+    else if (kind == 'm')
+    {
+        mb = std::max(oneWave, k);
+    }
+    int const cap = static_cast<int>(kernels::xqaSm120SpecDecMaxSubSeqs()) / seqs;
+    return std::clamp(mb, 1, std::max(1, cap));
 }
 
 // The layer's KV cache view for sequences [seqOffset, seqOffset + batch) (as the stock op builds it).
@@ -489,9 +567,7 @@ void attention_sm120_verify(Tensor const& qkv, Tensor& output, int64_t q_seq_len
     x.kvCacheScale = kv_scale_quant_orig.data_ptr<float>();
     x.semaphores = reinterpret_cast<uint32_t*>(semaphores.data_ptr<int32_t>());
     x.scratch = base + ws.xqaScratch;
-    // One CTA wave over (sub-sequence, KV head, request), whatever the length: a decode CUDA graph freezes the
-    // launch, and sub-sequences past a short KV find no tile and merge as empty.
-    x.multiBlock = std::max(1, sms / static_cast<int>(n * kernels::kXqaSm120KvHeads));
+    x.multiBlock = static_cast<uint32_t>(verifyMultiBlock(static_cast<int>(n), sms));
     x.enablePdl = tensorrt_llm::common::getEnvEnablePDL();
     kernels::xqaSm120SpecDec(x, stream);
 }

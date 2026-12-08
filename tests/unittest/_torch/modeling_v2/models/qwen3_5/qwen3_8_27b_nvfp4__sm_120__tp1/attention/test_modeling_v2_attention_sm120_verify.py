@@ -177,7 +177,8 @@ class _Case:
 
 
 #: (lengths, p): the decode graph's verify widths (MTP-1..4), short chains, page-boundary
-#: lengths, one-wave splits of long histories, and the largest batch of one CTA wave (47).
+#: lengths, long histories split over one CTA wave (up to 5 requests) or 4 waves (from 6, the
+#: default split), and 47 requests (one CTA per request and KV head in each wave).
 CASES = [
     ([37], 4),
     ([4, 33, 64, 65], 4),

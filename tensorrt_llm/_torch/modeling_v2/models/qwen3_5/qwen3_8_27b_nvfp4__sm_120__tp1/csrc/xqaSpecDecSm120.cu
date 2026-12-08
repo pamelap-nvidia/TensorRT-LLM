@@ -80,6 +80,17 @@ uint32_t specDecSmem()
 
 } // namespace
 
+uint32_t xqaSm120SpecDecMaxSubSeqs()
+{
+    // kernel_mha's multi-block layout (mha.cu): the row maxes, the row sums, then the partial output tiles of all
+    // sub-sequences, each segment aligned to its element size. n fits if roundUp(2 n rowBytes, tileBytes) + n tileBytes
+    // <= the scratch, which (scratch - tileBytes) / (2 rowBytes + tileBytes) guarantees.
+    constexpr size_t rowBytes = sizeof(SMemWarpRowMax);
+    constexpr size_t tileBytes
+        = sizeof(Vec<Array2D<LdGrain, nbValidRows, SharedMem::XSmemBuffer::cols>, gemm1WarpsPerGrp>);
+    return static_cast<uint32_t>((xqaSm120ScratchBytes() - tileBytes) / (2 * rowBytes + tileBytes));
+}
+
 void xqaSm120SpecDec(XqaSm120SpecDecArgs const& a, cudaStream_t stream)
 {
     TLLM_CHECK(a.batch >= 1 && a.multiBlock >= 1);
@@ -92,6 +103,11 @@ void xqaSm120SpecDec(XqaSm120SpecDecArgs const& a, cudaStream_t stream)
     auto* const output = static_cast<OutputHead*>(a.output);
     uint32_t const nbKHeads = kXqaSm120KvHeads;
     uint32_t const nbTokenBlocksPerGrp = divUp(a.qSeqLen * HEAD_GRP_SIZE, uint32_t{rowsPerBlock});
+    size_t const nbSubSeq = size_t{a.multiBlock} * nbKHeads * nbTokenBlocksPerGrp * a.batch;
+    TLLM_CHECK_WITH_INFO(a.multiBlock == 1 || nbSubSeq <= xqaSm120SpecDecMaxSubSeqs(),
+        "XQA spec-dec: %u splits x %u KV heads x batch %u = %zu sub-sequences, more than the %u the multi-block "
+        "scratch holds",
+        a.multiBlock, nbKHeads, a.batch, nbSubSeq, xqaSm120SpecDecMaxSubSeqs());
 
     cudaLaunchConfig_t cfg = {};
     cudaLaunchAttribute attr[1];

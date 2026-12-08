@@ -50,9 +50,14 @@ struct XqaSm120SpecDecArgs
     float const* kvCacheScale;  // device [1]: dequantization scale of K and V
     uint32_t* semaphores;       // xqaSm120SemaphoreWords words for >= batch * 4 sequences, zeroed once
     void* scratch;              // xqaSm120ScratchBytes bytes
-    uint32_t multiBlock;        // xqaSm120MultiBlockCount(batch, ...): one CTA per (sub-sequence, KV head, request)
+    uint32_t multiBlock;        // KV splits: one CTA per (split, KV head, request); multiBlock x 4 x batch must not
+                                // exceed xqaSm120SpecDecMaxSubSeqs() unless it is 1
     bool enablePdl;
 };
+
+// The (split, KV head, request) partial results the multi-block mode can keep in the xqaSm120ScratchBytes scratch: a
+// row max and a row sum (128 bytes each) and a 32-row partial output tile (16 KiB) each, so 4,524.
+uint32_t xqaSm120SpecDecMaxSubSeqs();
 
 // Launches kernel_mha (SPEC_DEC). The KV of all qSeqLen tokens must already be in the cache.
 void xqaSm120SpecDec(XqaSm120SpecDecArgs const& args, cudaStream_t stream);
