@@ -1244,13 +1244,14 @@ class PrefillTarget:
         """The drafter's attention in the first draft pass of this step, on this target's op:
         `[n, q_width]` from the fused `[Q | K | V]` rows `qkv` `[n, q_width + 2 * kv_width]` its
         prologue wrote (gemma q/k norms and MRoPE applied, as `qkv_gemma_rmsnorm_rope_gate`
-        does). Every row's K/V goes to the drafter's pages and the context FMHA runs over the
-        contexts, as in the target's layers; a mixed step's chains take the verify step's
-        SPEC_DEC launch. Draft step 0 sees the target's batch unchanged, so the step `prepare`
-        built applies: on the target's KV cache, or on a separate draft KV cache, whose page
-        table, pools and page size the draft loop swaps into `md` (`draft_kv_cache_context`).
-        None where it does not: not this step's prefill (a decode step), drafter pages this op
-        does not read, other rows, or under a breakable CUDA graph."""
+        does). Every row's K/V goes to the drafter's pages; the context FMHA runs only each
+        context's last q-tile (the pass reads a context's last row; the other context rows are
+        zero); a mixed step's chains take the verify step's SPEC_DEC launch. Draft step 0 sees
+        the target's batch unchanged, so the step `prepare` built applies: on the target's KV
+        cache, or on a separate draft KV cache, whose page table, pools and page size the draft
+        loop swaps into `md` (`draft_kv_cache_context`). None where it does not: not this step's
+        prefill (a decode step), drafter pages this op does not read, other rows, or under a
+        breakable CUDA graph."""
         core = self.core
         step = self._step
         bound = core._bound
@@ -1283,7 +1284,9 @@ class PrefillTarget:
                 v = _on_manager(v, md, slice(c, c + step.num_decodes))
         n = step.num_tokens
         c = n if v is None else step.num_prefill_tokens
-        out = torch.empty((n, core.q_width), dtype=qkv.dtype, device=qkv.device)
+        # Zeroed: the rows before each context's last q-tile stay unwritten (below) and still pass
+        # through the gate, o_proj and the norm before the pick drops them.
+        out = torch.zeros((n, core.q_width), dtype=qkv.dtype, device=qkv.device)
         attention_sm120(
             qkv[:c],
             out[:c],
@@ -1292,11 +1295,10 @@ class PrefillTarget:
             kv_scale_quant_orig=core.kv_scale_quant_orig,
             buffers=bound.attn_buffers,
             q_scaling=_Q_SCALING,
-            # Every row, though this pass reads one per request: the op skips the leading q-tiles
-            # only where splitting the last one saves a whole wave (never for a lone 8K chunk);
-            # elsewhere the flag only trades its TMA kernel for the fmha_v2-derived one (8.0 vs
-            # 10.2 ms at a 24K prefix on RTX PRO 6000).
-            skip_leading_q_tiles=False,
+            # This pass reads one row per request (a context's last): every context's K/V is
+            # appended, and the TMA kernel runs each context's last q-tile alone, split along KV
+            # over one wave, instead of every q-tile.
+            skip_leading_q_tiles=True,
             shared_prefix_min_batch=_XQA_SHARED_PREFIX_MIN_BATCH,
             **attn,
         )
@@ -1831,10 +1833,10 @@ class _TargetAttentionDraft:
     """Mixin for the drafter's attention module: while its layer's picked pass sets
     ``_q27_attention`` (`_PickRowsMTPLayer`), the backend call on the fused ``[Q | K | V]``
     rows goes to it (the target's `draft_attention`: on a step with context rows the target's TMA
-    prompt kernel, where on RTX PRO 6000 the engine's fmha_v2 over an 8K chunk took 2.4 ms at
-    prefix 0 and 15.6 ms at 24K, about twice a target layer; on a decode step the verify step's
-    SPEC_DEC launch). Where it returns None, and on every other pass, the engine's backend runs;
-    the output gate and o_proj stay the module's."""
+    prompt kernel over each context's last q-tile, where on RTX PRO 6000 the engine's fmha_v2 over
+    an 8K chunk took 2.4 ms at prefix 0 and 15.6 ms at 24K, about twice a target layer; on a
+    decode step the verify step's SPEC_DEC launch). Where it returns None, and on every other
+    pass, the engine's backend runs; the output gate and o_proj stay the module's."""
 
     _suffix = "OnTarget"
     _q27_attention = None

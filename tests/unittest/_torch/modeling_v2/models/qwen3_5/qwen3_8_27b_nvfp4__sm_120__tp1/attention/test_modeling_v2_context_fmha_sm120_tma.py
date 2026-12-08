@@ -14,7 +14,15 @@ error on the same inputs is 0.012 to 0.017; a wrong mask, page, head, piece or s
 and no more than 1.5x the fmha_v2-derived kernel's error plus 2e-3. Every row is written (the op presets
 NaN). The cases cover single and batched sequences, 1- and 2-token chunks, chunks that are not a
 multiple of the 128-row q-tile, and (on a 188-SM part) single long-prefix sequences whose last partial
-wave runs as KV pieces plus the merge kernel; the split and unsplit runs of those agree.
+wave runs as KV pieces plus the merge kernel. Each piece rounds P to e4m3 against its own running max,
+so a split item is not bit-equal to the unsplit one: the two differ about as much as either differs
+from the reference. Only the last partial wave splits there, so the whole outputs agree within 5e-3.
+
+``last_only`` (the attention op's ``skip_leading_q_tiles`` on this kernel, for callers that read only
+each sequence's last row): one work item per (sequence, head), the sequence's own last q-tile, split
+along KV over one wave when the items fill less than one. Only those rows may be written. Unsplit, they
+are the full run's rows bit for bit; split, they are as close to the reference (computed for those rows
+alone) as the unsplit run.
 """
 
 import pytest
@@ -30,6 +38,7 @@ pytestmark = pytest.mark.skipif(
 DEV = "cuda"
 H, HKV, D = 24, 4, 256
 TPB = 32
+BM = 128  # the kernel's q-tile
 DEFAULT_BMM1 = 1.0 / 16.0  # 1 / sqrt(256)
 
 
@@ -80,7 +89,7 @@ class _Case:
         self.cu_q = torch.tensor(cq, dtype=torch.int32, device=DEV)
         self.cu_kv = torch.tensor(ck, dtype=torch.int32, device=DEV)
 
-    def tma(self, split=True, bmm1=DEFAULT_BMM1, bmm2=1.0):
+    def tma(self, split=True, bmm1=DEFAULT_BMM1, bmm2=1.0, last_only=False):
         out = target.native_ops.context_fmha_sm120_tma_test(
             self.q.view(torch.uint8),
             self.pool,
@@ -91,6 +100,7 @@ class _Case:
             bmm1,
             bmm2,
             split,
+            last_only,
         )
         torch.cuda.synchronize()
         assert out.shape == (sum(self.q_lens), H, D) and out.dtype == torch.bfloat16
@@ -112,22 +122,34 @@ class _Case:
         torch.cuda.synchronize()
         return out
 
-    def reference(self, bmm1=DEFAULT_BMM1, bmm2=1.0):
-        out = torch.empty(sum(self.q_lens), H, D, dtype=torch.float32, device=DEV)
+    def reference(self, bmm1=DEFAULT_BMM1, bmm2=1.0, last_tile_only=False):
+        """fp32 attention; with ``last_tile_only`` only each sequence's last q-tile (the other
+        rows NaN)."""
+        out = torch.full((sum(self.q_lens), H, D), float("nan"), dtype=torch.float32, device=DEV)
         q32 = self.q.float()
         row0 = 0
         for i, (lq, L) in enumerate(zip(self.q_lens, self.kv_lens)):
             k32, v32 = self.k[i].float(), self.v[i].float()
-            pos = (L - lq) + torch.arange(lq, device=DEV)
+            first = BM * ((lq - 1) // BM) if last_tile_only else 0
+            pos = (L - lq) + torch.arange(first, lq, device=DEV)
             masked = torch.arange(L, device=DEV)[None, :] > pos[:, None]
             for h in range(H):
-                s = q32[row0 : row0 + lq, h] @ k32[:, h // (H // HKV)].T
+                s = q32[row0 + first : row0 + lq, h] @ k32[:, h // (H // HKV)].T
                 s.masked_fill_(masked, float("-inf"))
-                out[row0 : row0 + lq, h] = (
+                out[row0 + first : row0 + lq, h] = (
                     torch.softmax(s * bmm1, dim=-1) @ v32[:, h // (H // HKV)] * bmm2
                 )
             row0 += lq
         return out
+
+    def last_tile_rows(self):
+        """Rows of each sequence's last q-tile."""
+        keep = torch.zeros(sum(self.q_lens), dtype=torch.bool, device=DEV)
+        row0 = 0
+        for lq in self.q_lens:
+            keep[row0 + BM * ((lq - 1) // BM) : row0 + lq] = True
+            row0 += lq
+        return keep
 
 
 def _rel_rms(a, b):
@@ -177,7 +199,9 @@ def test_tma_split_matches_unsplit(q_lens, prefixes):
     c = _Case(q_lens, prefixes, seed=7)
     split = c.tma(split=True)
     whole = c.tma(split=False)
-    # Same arithmetic per piece; the merge only reassociates the row sums.
+    # A split item rounds P against its pieces' own running maxima, so it differs from the unsplit
+    # one about as much as either does from the reference; only the last partial wave's 4-8 of 192-384
+    # items split here, which keeps the whole outputs within 5e-3.
     assert _rel_rms(split, whole) < 5e-3
 
 
@@ -192,4 +216,58 @@ def test_tma_deterministic():
     c = _Case([1500, 300], [7000, 100], seed=11)
     a = c.tma()
     b = c.tma()
+    assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+LAST_ONLY_CASES = [
+    # (q lengths, cached prefixes)
+    # An AgentX-sized chunk (8,128 rows: a last q-tile of 64) at prefix 0 and over long prefixes:
+    # 24 items, 7 KV pieces each on 188 SMs.
+    ([8128], [0]),
+    ([8128], [65536]),
+    ([8128], [100000]),
+    ([128], [3000]),
+    ([1], [70000]),
+    # A KV too short for 2 pieces of 4 tiles: the items run whole.
+    ([200], [100]),
+    ([300], [0]),
+    # 2 and 3 sequences (48 and 72 items: 3 and 2 pieces), lengths around the q-tile.
+    ([8128, 64], [20000, 50000]),
+    ([700, 129, 1500], [9000, 0, 333]),
+    ([2, 1, 64], [40000, 33, 4096]),
+    # 8 sequences: 192 items, more than one wave: no split.
+    ([1000] * 8, [5000, 0, 100, 7000, 33, 64, 4096, 1]),
+]
+
+
+@pytest.mark.parametrize("q_lens,prefixes", LAST_ONLY_CASES)
+def test_tma_last_q_tile_only(q_lens, prefixes):
+    c = _Case(q_lens, prefixes, seed=sum(q_lens) + sum(prefixes) + 1)
+    keep = c.last_tile_rows()
+    out = c.tma(last_only=True)
+    whole = c.tma(split=False, last_only=True)
+    for o in (out, whole):
+        assert torch.isnan(o[~keep].float()).all(), "a row before a sequence's last q-tile written"
+        assert not torch.isnan(o[keep].float()).any(), "a last q-tile row left unwritten or NaN"
+        assert not torch.isinf(o[keep].float()).any()
+    # Unsplit, each item is the full run's CTA for that q-tile: the same arithmetic, bit for bit.
+    full = c.tma(split=False)
+    assert torch.equal(whole[keep].view(torch.int16), full[keep].view(torch.int16))
+    # Split along KV, each piece rounds P to e4m3 against its own running max: not bit-equal to the
+    # unsplit run (about as far from it as either is from the reference), but as close to the reference.
+    ref = c.reference(last_tile_only=True)
+    err = _rel_rms(out[keep], ref[keep])
+    err_whole = _rel_rms(whole[keep], ref[keep])
+    assert err < 0.03, f"relative RMS {err:.4f} (unsplit {err_whole:.4f})"
+    assert err < 1.5 * err_whole + 2e-3, f"relative RMS {err:.4f} vs unsplit {err_whole:.4f}"
+    # Every sequence's last row, the one the callers read.
+    last = torch.tensor(q_lens, device=DEV).cumsum(0) - 1
+    err_last = _rel_rms(out[last], ref[last])
+    assert err_last < 0.03, f"last rows: relative RMS {err_last:.4f}"
+
+
+def test_tma_last_q_tile_only_deterministic():
+    c = _Case([8128], [30000], seed=13)
+    a = c.tma(last_only=True)
+    b = c.tma(last_only=True)
     assert torch.equal(a.view(torch.int16), b.view(torch.int16))

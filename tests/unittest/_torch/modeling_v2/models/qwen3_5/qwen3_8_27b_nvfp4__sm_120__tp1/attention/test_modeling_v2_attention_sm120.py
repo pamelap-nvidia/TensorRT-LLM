@@ -20,6 +20,7 @@ chunked prefill contexts of 1 to 3 sequences (the last q-tile KV split), a mixed
 and the final layer's skipped leading q-tiles.
 """
 
+import os
 import zlib
 
 import pytest
@@ -39,7 +40,6 @@ from _torch.modeling_v2.attention.test_modeling_v2_thop_attention import (  # no
     _PagedAttnEnv,
     assert_within_ulp,
 )
-
 from _torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.attention.test_modeling_v2_context_fmha_sm120 import (  # noqa: E402,E501
     _choose_num_pieces,
     _split_q_len_or_skip,
@@ -57,8 +57,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__t
 
 #: The target's decode shared-prefix threshold (modeling._XQA_SHARED_PREFIX_MIN_BATCH).
 SHARED_PREFIX_MIN_BATCH = 8
-#: The context FMHA's q-tile height.
+#: The context FMHA's q-tile height (the fmha_v2-derived kernel's).
 FMHA_Q_TILE = 64
+#: The TMA prompt kernel's q-tile height.
+TMA_Q_TILE = 128
 
 #: The longest history `_compare` holds an e4m3 call to; see `_compare_fp8_long_history`.
 FP8_ROW_MAX_MODEL_KEYS = 256
@@ -362,13 +364,26 @@ def test_attention_sm120(cell, monkeypatch) -> None:
         ref = _op_reference(env, qkv, list(new), rids, causal=True, e4m3=True)
         defined = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
         if skip:
-            assert _choose_num_pieces(nc, max(new[:nc])) > 0, "the skip runs only with the split"
-            first_kept = FMHA_Q_TILE * ((max(new[:nc]) + FMHA_Q_TILE - 1) // FMHA_Q_TILE - 1)
+            # The TMA kernel (one context, or none under 64 rows) runs each context's own last
+            # 128-row q-tile; the fmha_v2-derived kernel skips on its split, where the batch's last
+            # 64-row q-tile holds every context's last row.
+            tma = os.environ.get("TRTLLM_Q27_CTX_FMHA") != "v2" and (nc == 1 or min(new[:nc]) >= 64)
+            if not tma:
+                assert _choose_num_pieces(nc, max(new[:nc])) > 0, (
+                    "the skip runs only with the split"
+                )
             start = 0
             for n in new[:nc]:
+                if tma:
+                    first_kept = TMA_Q_TILE * ((n - 1) // TMA_Q_TILE)
+                else:
+                    first_kept = FMHA_Q_TILE * (
+                        (max(new[:nc]) + FMHA_Q_TILE - 1) // FMHA_Q_TILE - 1
+                    )
                 defined[start : start + min(first_kept, n)] = False
                 start += n
-            # The split ran: the rows it may skip were left as they were.
+            assert (~defined).any(), "the cell skips no row"
+            # The rows the kernel may skip were left as they were.
             assert (out[~defined] == -7.0).all(), "a skipped leading q-tile row was written"
         longest = max(c + n * (step + 1) for c, n in zip(cached, new))
         compare = _compare_fp8_long_history if longest > FP8_ROW_MAX_MODEL_KEYS else _compare

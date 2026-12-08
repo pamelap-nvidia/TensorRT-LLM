@@ -289,6 +289,8 @@ int64_t attention_sm120_semaphore_words(int64_t max_seqs)
 // kv_scale_orig_quant / kv_scale_quant_orig: [1] FP32 device
 // workspace:                  attention_sm120_workspace_bytes(workspace_max_tokens, workspace_max_seqs) bytes
 // semaphores:                 attention_sm120_semaphore_words(workspace_max_seqs) int32 words, zeroed once
+// skip_leading_q_tiles:       the caller reads only each context's last row of output: context rows before that
+//                             context's last q-tile may be left unwritten (contextFmhaSm120Run.h)
 void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, int64_t num_ctx_tokens,
     Tensor const& sequence_length, Tensor const& host_past_key_value_lengths, Tensor const& context_lengths,
     Tensor const& host_context_lengths, Tensor const& kv_cache_block_offsets, Tensor const& host_kv_cache_pool_pointers,
@@ -452,6 +454,7 @@ void attention_sm120(Tensor const& qkv, Tensor& output, int64_t num_contexts, in
             minQ = std::min(minQ, static_cast<int>(host_context_lengths.data_ptr<int32_t>()[i]));
         }
         fmha.allowTma = batch == 1 || minQ >= 64;
+        fmha.minQSeqLen = minQ;
         kernels::runContextFmhaSm120(fmha, stream);
     }
 

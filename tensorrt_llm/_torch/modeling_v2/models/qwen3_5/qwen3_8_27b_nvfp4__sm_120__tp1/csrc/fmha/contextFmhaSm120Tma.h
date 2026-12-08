@@ -48,6 +48,10 @@ struct ContextFmhaSm120TmaArgs
     void* splitWorkspace;         // partials of the tail split, or nullptr (no split)
     size_t splitWorkspaceBytes;
     int multiProcessorCount;
+    // Only each sequence's last q-tile (the caller reads only each sequence's last row): one work item per (sequence,
+    // head), split along KV over one wave when the items fill less than one; rows before each sequence's last q-tile
+    // are left unwritten.
+    bool lastQTileOnly;
 };
 
 // Bytes of the split workspace per KV piece (the split uses at most one wave of pieces).

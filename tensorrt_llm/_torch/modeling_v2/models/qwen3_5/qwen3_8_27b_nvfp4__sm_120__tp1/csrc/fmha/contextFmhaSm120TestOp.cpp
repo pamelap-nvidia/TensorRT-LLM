@@ -28,6 +28,7 @@
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <algorithm>
 #include <c10/cuda/CUDAGuard.h>
 #include <cmath>
 #include <cstdint>
@@ -137,16 +138,27 @@ Tensor context_fmha_sm120_test(Tensor const& q, Tensor const& kv_pool, Tensor co
     fmha.qTokens = t;
     fmha.hostKvLen = -1;
     fmha.allowTma = false; // this op tests the fmha_v2-derived kernel
+    {
+        Tensor const cuQHost = cu_q_seqlens.to(torch::kCPU);
+        int32_t const* cq = cuQHost.data_ptr<int32_t>();
+        int minQ = static_cast<int>(max_q_len);
+        for (int i = 0; i < b; ++i)
+        {
+            minQ = std::min(minQ, cq[i + 1] - cq[i]);
+        }
+        fmha.minQSeqLen = minQ;
+    }
     kernels::runContextFmhaSm120(fmha, stream);
     return out;
 }
 
 // The TMA kernel (contextFmhaSm120Tma.cu) on the same inputs as context_fmha_sm120_test. split: pass the split
-// workspace (one long-prefix sequence may run its last partial wave as KV pieces + a merge). Returns [T, 24, 256] BF16
-// preset to NaN.
+// workspace (one long-prefix sequence may run its last partial wave as KV pieces + a merge; with last_only, the last
+// q-tiles as KV pieces over one wave). last_only: each sequence's last q-tile alone (lastQTileOnly). Returns
+// [T, 24, 256] BF16 preset to NaN.
 Tensor context_fmha_sm120_tma_test(Tensor const& q, Tensor const& kv_pool, Tensor const& block_offsets,
     Tensor const& cu_q_seqlens, Tensor const& cu_kv_seqlens, int64_t max_q_len, double bmm1_scale, double bmm2_scale,
-    bool split)
+    bool split, bool last_only)
 {
     CHECK_TH_CUDA(q);
     CHECK_TH_CUDA(kv_pool);
@@ -207,6 +219,7 @@ Tensor context_fmha_sm120_tma_test(Tensor const& q, Tensor const& kv_pool, Tenso
     a.splitWorkspace = split ? splitWorkspace.data_ptr() : nullptr;
     a.splitWorkspaceBytes = split ? kernels::contextFmhaSm120SplitWorkspaceBytes() : 0;
     a.multiProcessorCount = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+    a.lastQTileOnly = last_only;
     kernels::runContextFmhaSm120Tma(a, stream);
     return out;
 }
@@ -223,7 +236,8 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
         " bool skip_leading) -> Tensor");
     m.def(
         "context_fmha_sm120_tma_test(Tensor q, Tensor kv_pool, Tensor block_offsets, Tensor cu_q_seqlens,"
-        " Tensor cu_kv_seqlens, int max_q_len, float bmm1_scale, float bmm2_scale, bool split) -> Tensor");
+        " Tensor cu_kv_seqlens, int max_q_len, float bmm1_scale, float bmm2_scale, bool split,"
+        " bool last_only=False) -> Tensor");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)

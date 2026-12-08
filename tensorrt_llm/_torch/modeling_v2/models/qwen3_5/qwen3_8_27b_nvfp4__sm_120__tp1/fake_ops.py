@@ -99,7 +99,16 @@ def _context_fmha_sm120_test(
 
 @torch.library.register_fake(f"{_NS}::context_fmha_sm120_tma_test")
 def _context_fmha_sm120_tma_test(
-    q, kv_pool, block_offsets, cu_q_seqlens, cu_kv_seqlens, max_q_len, bmm1_scale, bmm2_scale, split
+    q,
+    kv_pool,
+    block_offsets,
+    cu_q_seqlens,
+    cu_kv_seqlens,
+    max_q_len,
+    bmm1_scale,
+    bmm2_scale,
+    split,
+    last_only=False,
 ):
     # FP8 q [T, 24, 256] -> BF16 [T, 24, 256].
     return q.new_empty(q.shape, dtype=torch.bfloat16)

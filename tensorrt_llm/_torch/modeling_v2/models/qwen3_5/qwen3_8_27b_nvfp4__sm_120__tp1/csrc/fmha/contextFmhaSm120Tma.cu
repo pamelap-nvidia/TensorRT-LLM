@@ -35,7 +35,9 @@
 //
 // Work items are (sequence, query head, 128-row q-tile), head-major with the last (longest) q-tile first. One sequence
 // over a long prefix whose last wave is at most half full runs that wave's items as KV pieces (one wave) that write
-// unnormalized partials to the split workspace; a merge kernel combines them.
+// unnormalized partials to the split workspace; a merge kernel combines them. With lastOnly (a caller that reads only
+// each sequence's last row, as the MTP drafter's pass over a prompt chunk) a sequence owns one item per head, its
+// own last q-tile, and those items run as KV pieces over one wave when they fill less than one.
 
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/fmha/contextFmhaSm120Tma.h"
 
@@ -91,6 +93,7 @@ struct Params
     int const* blockTable; // [B][2][maxBlocks]
     int maxBlocks;
     int qTiles;     // max q tiles of a sequence; a sequence owns qTiles * 24 work items (head-major, last q-tile first)
+    int lastOnly;   // != 0: a sequence owns 24 work items instead, one per head, each its own last q-tile
     int fullCtas;   // CTAs [0, fullCtas) run whole items
     int pieces;     // the items after fullCtas run as `pieces` CTAs each over contiguous KV tile ranges (1: none)
     float* partO;   // [piece CTA][128][256] unnormalized O of the split items
@@ -240,16 +243,17 @@ __global__ void __launch_bounds__(kThreads, 1) contextFmhaSm120TmaKernel(
         item = p.fullCtas + piece / p.pieces;
         part = piece % p.pieces;
     }
-    int const perSeq = p.qTiles * kH;
+    int const perSeq = p.lastOnly ? kH : p.qTiles * kH;
     int const seq = item / perSeq;
     int const x = item - seq * perSeq;
     int const qBegin = p.cuQ[seq];
     int const qLen = p.cuQ[seq + 1] - qBegin;
     int const kvLen = p.cuKv[seq + 1] - p.cuKv[seq];
     int const nQT = (qLen + kBM - 1) / kBM;
-    int const head = x / p.qTiles;
-    int const qt = p.qTiles - 1 - (x - head * p.qTiles); // longest (last) q-tile first
-    if (qt >= nQT)
+    int const head = p.lastOnly ? x : x / p.qTiles;
+    // Longest (last) q-tile first; with lastOnly, the sequence's own last q-tile.
+    int const qt = p.lastOnly ? nQT - 1 : p.qTiles - 1 - (x - head * p.qTiles);
+    if (qt < 0 || qt >= nQT)
     {
         return;
     }
@@ -624,17 +628,17 @@ __global__ void __launch_bounds__(kThreads, 1) contextFmhaSm120TmaKernel(
 __global__ void __launch_bounds__(256) contextFmhaSm120TmaMergeKernel(Params const p)
 {
     int const item = p.fullCtas + blockIdx.x;
-    int const perSeq = p.qTiles * kH;
+    int const perSeq = p.lastOnly ? kH : p.qTiles * kH;
     int const seq = item / perSeq;
     int const x = item - seq * perSeq;
     int const qBegin = p.cuQ[seq];
     int const qLen = p.cuQ[seq + 1] - qBegin;
-    int const head = x / p.qTiles;
-    int const qt = p.qTiles - 1 - (x - head * p.qTiles);
+    int const head = p.lastOnly ? x : x / p.qTiles;
+    int const qt = p.lastOnly ? (qLen + kBM - 1) / kBM - 1 : p.qTiles - 1 - (x - head * p.qTiles);
     int const lane = threadIdx.x & 31;
     int const r = blockIdx.y * 8 + (threadIdx.x >> 5);
     int const row = qt * kBM + r;
-    if (row >= qLen)
+    if (qt < 0 || row >= qLen)
     {
         return;
     }
@@ -767,25 +771,41 @@ void runContextFmhaSm120Tma(ContextFmhaSm120TmaArgs const& a, cudaStream_t strea
     p.blockTable = reinterpret_cast<int const*>(a.kvCache.data);
     p.maxBlocks = a.kvCache.mMaxBlocksPerSeq;
     p.qTiles = (a.maxQSeqLen + ft::kBM - 1) / ft::kBM;
+    p.lastOnly = a.lastQTileOnly ? 1 : 0;
     p.bmm1ScaleDevice = a.bmm1ScaleDevice;
     p.bmm2ScaleDevice = a.bmm2ScaleDevice;
 
     int const sms = a.multiProcessorCount;
-    int const items = p.qTiles * ft::kH * a.batch;
-    // One long-prefix sequence (items of nearly equal work) whose last wave is at most half full: split the items of
-    // that wave along KV over one wave, at least 4 KV tiles per piece.
+    int const items = (a.lastQTileOnly ? 1 : p.qTiles) * ft::kH * a.batch;
     int const fullWaves = items / sms;
     int const tail = items - fullWaves * sms;
     int pieces = 1;
-    if (a.batch == 1 && a.hostKvLen >= 2 * a.maxQSeqLen && tail > 0 && 2 * tail <= sms && a.splitWorkspace != nullptr)
+    if (a.lastQTileOnly)
     {
+        // Each sequence's last q-tile alone: the 24 items of 1 to 7 sequences fill less than one wave (188 SMs), so
+        // split every item along KV over one wave (7 pieces for one sequence), at least 4 KV tiles per piece where the
+        // KV length is known (one sequence).
+        if (fullWaves == 0 && a.splitWorkspace != nullptr)
+        {
+            pieces = std::min(sms / items, 16);
+            if (a.hostKvLen > 0)
+            {
+                pieces = std::min(pieces, a.hostKvLen / ft::kBN / 4);
+            }
+        }
+    }
+    else if (a.batch == 1 && a.hostKvLen >= 2 * a.maxQSeqLen && tail > 0 && 2 * tail <= sms
+        && a.splitWorkspace != nullptr)
+    {
+        // One long-prefix sequence (items of nearly equal work) whose last wave is at most half full: split the items
+        // of that wave along KV over one wave, at least 4 KV tiles per piece.
         int const prefixTiles = (a.hostKvLen - a.maxQSeqLen) / ft::kBN;
         pieces = std::min(std::min(sms / tail, 16), prefixTiles / 4);
-        size_t const perPiece = contextFmhaSm120TmaSplitBytesPerPiece();
-        while (pieces >= 2 && static_cast<size_t>(tail) * pieces * perPiece > a.splitWorkspaceBytes)
-        {
-            --pieces;
-        }
+    }
+    size_t const perPiece = contextFmhaSm120TmaSplitBytesPerPiece();
+    while (pieces >= 2 && static_cast<size_t>(tail) * pieces * perPiece > a.splitWorkspaceBytes)
+    {
+        --pieces;
     }
     if (pieces >= 2)
     {

@@ -14,6 +14,8 @@
 * on a separate draft KV cache that attention reads the drafter's pool offset and the page table, pools and
   page size the draft loop swapped into the metadata, with the step's lengths, and declines pages the target's
   op does not read;
+* on a prompt step that attention asks the op for each context's last q-tile only
+  (``skip_leading_q_tiles``: the pass reads a context's last row), into an output whose other rows are zero;
 * on a decode step, draft step 0's attention takes the verify step's SPEC_DEC launch with the step's lengths
   and per-row lengths, on the drafter's page table, pools and page size when it has its own cache (the
   per-row table rebuilt from it), and declines where that launch does not apply; the target core sends
@@ -243,6 +245,62 @@ def test_draft_attention_args_on_draft_cache():
     torch.testing.assert_close(gen["kv_cache_block_offsets"], md.kv_cache_block_offsets[:, 2:5])
     # The step's own arguments stay the target's.
     assert args["kv_cache_block_offsets"] is None and args["tokens_per_block"] == 64
+
+
+def test_draft_attention_on_prefill_step(monkeypatch):
+    calls = []
+
+    def op(qkv, out, **kw):
+        calls.append(dict(kw, rows=qkv.shape[0]))
+        out[-1] = 5.0  # a context's last row; the rows before its last q-tile may stay unwritten
+
+    monkeypatch.setattr(M, "attention_sm120", op)
+    monkeypatch.setattr(M, "is_in_breakable_cuda_graph", lambda: False)
+
+    class _Bound:
+        cm = object()
+        pool_idx = {3: 0, 7: 1, 64: 2}
+        attn_buffers = "buffers"
+
+    class _Core:
+        _bound = _Bound()
+        draft_attn_layer = 64
+        q_width, kv_width = 12, 4
+        kv_scale_orig_quant = kv_scale_quant_orig = "unit"
+
+    class _Metadata:  # the drafter's layer in the target's KV cache
+        num_contexts = 2
+        kv_cache_manager = _Bound.cm
+        max_seq_len = 4096
+
+    # A prompt step of two contexts (5 and 3 rows), as `prepare` leaves it.
+    n = 8
+    attn = dict(num_contexts=2, num_ctx_tokens=n, sequence_length=torch.tensor([5, 3]))
+    pt = M.PrefillTarget(_Core())
+    pt._step = M._PrefillStep(
+        num_tokens=n,
+        physical_tokens=n,
+        num_prefill_tokens=n,
+        num_prefills=2,
+        num_decodes=0,
+        attn=attn,
+        verify=None,
+        si_p=None,
+        si_d=None,
+        hi_p=None,
+        all_initial_states=True,
+        qsl_long_p=None,
+        skip_leading_q_tiles=False,  # the target's final layer: every row (the drafter reads them)
+        row_slice=None,
+    )
+    qkv = torch.randn(n, 12 + 2 * 4)
+    out = pt.draft_attention(qkv, _Metadata())
+    assert out.shape == (n, 12) and len(calls) == 1
+    kw = calls[0]
+    assert kw["skip_leading_q_tiles"] is True and kw["rows"] == n and kw["layer_idx"] == 2
+    assert kw["num_contexts"] == 2 and kw["sequence_length"] is attn["sequence_length"]
+    # What the op leaves unwritten is zero (it passes the gate, o_proj and the norm before the pick).
+    assert (out[-1] == 5.0).all() and (out[:-1] == 0).all()
 
 
 def test_draft_attention_on_decode_step(monkeypatch):

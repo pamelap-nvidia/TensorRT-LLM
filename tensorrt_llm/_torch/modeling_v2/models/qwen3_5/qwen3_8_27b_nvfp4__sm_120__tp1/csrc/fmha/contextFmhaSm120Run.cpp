@@ -36,6 +36,7 @@ namespace
 constexpr int kNumHeads = 24;
 constexpr int kNumKvHeads = 4;
 constexpr int kHeadSize = 256;
+constexpr int kV2QTile = 64; // the fmha_v2-derived kernel's q-tile
 
 uint32_t floatBits(float x)
 {
@@ -65,7 +66,7 @@ size_t contextFmhaSm120SplitWorkspaceBytes()
 
 void runContextFmhaSm120(ContextFmhaSm120Args const& a, cudaStream_t stream)
 {
-    if (a.allowTma && !a.skipLeadingQTiles && tmaKernelEnabled())
+    if (a.allowTma && tmaKernelEnabled())
     {
         ContextFmhaSm120TmaArgs t{};
         t.qFp8 = a.qFp8;
@@ -82,6 +83,7 @@ void runContextFmhaSm120(ContextFmhaSm120Args const& a, cudaStream_t stream)
         t.splitWorkspace = a.splitWorkspace;
         t.splitWorkspaceBytes = a.splitWorkspace != nullptr ? kContextFmhaSm120SplitWorkspaceBytes : 0;
         t.multiProcessorCount = a.multiProcessorCount;
+        t.lastQTileOnly = a.skipLeadingQTiles; // each sequence's own last q-tile: any batch
         runContextFmhaSm120Tma(t, stream);
         return;
     }
@@ -126,7 +128,10 @@ void runContextFmhaSm120(ContextFmhaSm120Args const& a, cudaStream_t stream)
     params.has_alibi = false;
     params.attention_sinks = nullptr;
 
-    launchContextFmhaSm120(params, a.multiProcessorCount, a.splitWorkspace, a.skipLeadingQTiles, stream);
+    // This kernel leaves rows unwritten only on its split, which runs the batch's last 64-row q-tile apart: that q-tile
+    // must hold every sequence's last row.
+    bool const skipV2 = a.skipLeadingQTiles && a.minQSeqLen > kV2QTile * ((a.maxQSeqLen + kV2QTile - 1) / kV2QTile - 1);
+    launchContextFmhaSm120(params, a.multiProcessorCount, a.splitWorkspace, skipV2, stream);
 }
 
 } // namespace kernels

@@ -23,8 +23,10 @@ the SwiGLU + NVFP4 epilogue, and the attention op: the engine's KV-cache append,
 SM120 e4m3 head-256 prompt attention (`fmha/`) and the XQA decode kernel compiled ahead of time
 (`xqa/`, with the one-wave multi-block cap and the shared-prefix (cascade) pass). The prompt
 attention runs a TMA kernel (`fmha/contextFmhaSm120Tma.cu`: 128-row q-tiles, one CTA per SM, a
-TMA loader warpgroup, the last partial wave of one long-prefix sequence split along KV); the
-fmha_v2-derived kernel (`fmha/contextFmhaSm120.cu`) keeps the last layer's last-q-tile split,
+TMA loader warpgroup, the last partial wave of one long-prefix sequence split along KV; where the
+caller reads only each sequence's last row, as the MTP drafter's first pass and the final layer
+without MTP do, each sequence's last q-tile alone, split along KV over one wave); the
+fmha_v2-derived kernel (`fmha/contextFmhaSm120.cu`, with its own last-q-tile split) keeps
 batches that hold a chunk under 64 rows next to other sequences, and
 `TRTLLM_Q27_CTX_FMHA=v2`. Under MTP the verify rows of every step, decode or mixed, run the XQA
 kernel built with SPEC_DEC (`xqaSpecDecSm120.cu`), which reads a request's KV once for its
@@ -34,7 +36,8 @@ The MTP drafter's first draft pass of a step keeps one row per request (a contex
 generation request's last accepted): its MLP and final norm run on those rows only (the draft
 loop's row pick; `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` runs every row), and its attention runs on
 this op as a target layer's does, on the drafter's own KV cache when it has one: the context FMHA
-in a step with context rows (the engine's fmha_v2 takes about twice the time), the verify step's
+over each context's last q-tile in a step with context rows (the engine's fmha_v2 runs every
+row, in about twice a target layer's time), the verify step's
 SPEC_DEC launch in a decode step (the engine's XQA tiles the 4 x 6 rows of a KV head in two
 16-row blocks). `TRTLLM_Q27_DRAFT_ATTN=prefill` keeps the engine's attention on decode steps,
 `TRTLLM_Q27_DRAFT_ATTN=engine` on every step.
@@ -49,7 +52,7 @@ Where it differs from the built-in `Qwen3_5VLModel` at the same settings:
 | context softmax | `expf` | base-2 `ex2.approx` |
 | shared-prefix decode | each request's KV walked alone | one prefix pass over all requests (FP8 Q/P), each suffix alone |
 | final layer of a long prefill step | every row | gate, o_proj, MLP and final norm on the read rows only |
-| MTP drafter's first pass with context rows | every row | MLP and final norm on one row per request |
+| MTP drafter's first pass with context rows | every row | attention (each context's last q-tile), MLP and final norm on one row per request |
 
 The FP8 to NVFP4 requantization is lossy and is on whenever the target claims the deployment;
 SciCode scores 45.04 against 46.15 for the built-in path (bf16 recurrent state, otherwise the same settings). `modeling_v2='off'`
