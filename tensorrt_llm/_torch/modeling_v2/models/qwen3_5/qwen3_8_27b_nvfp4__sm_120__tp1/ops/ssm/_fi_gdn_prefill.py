@@ -13,104 +13,92 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Host dispatch of the SM120 chunked gated delta rule over packed fp32 states: the
-context-parallel (CP) kernel, or the non-CP kernel (V-split x2 or fully fused).
+V-split x2 kernel or FlashInfer's fully fused one, whichever a fitted cost model says
+finishes the step's grid first.
 
-The SM120 branch of FlashInfer's ``flashinfer.chunk_gated_delta_rule`` (``gdn_prefill``,
-flashinfer-ai/flashinfer commit 69ff11fc4954396d98326656dc85debd2223f637, Apache-2.0)
-for ``use_cp="auto"``, packed fp32 initial / final states, no checkpoints, with two
-additions: a wave-aware CP gate (CP pays only when the longest sequence splits into at
-least ``CP_SM120_MIN_CHUNKS_PER_SEQ`` chunks) and the ``num_long_seqs`` hint the
-non-CP launch uses to pick V-split x2. The kernels and the heuristics it builds on are
-the installed FlashInfer's, imported unmodified.
+This began as the SM120 branch of FlashInfer's ``flashinfer.chunk_gated_delta_rule``
+(``gdn_prefill``, flashinfer-ai/flashinfer commit 69ff11fc4954396d98326656dc85debd2223f637,
+Apache-2.0) for ``use_cp="auto"``. It no longer takes that branch's context-parallel (CP)
+route. At this target's 48 heads on an RTX PRO 6000 (188 SMs), V-split x2 beat CP on
+every single sequence measured (kernel time, cold L2):
+
+* 4096 tokens: 0.267 vs 0.362 ms.
+* 8192 tokens: 0.518 vs 0.655 ms.
+* 16384 tokens: 1.020 vs 1.159 ms.
+
+The best CP segment lengths found (0.576 ms at 8192, 1.053 ms at 16384) do not catch
+up either. FlashInfer's heuristic picks CP only for a single sequence on a GDDR card
+(``N * heads * 3 < SMs``).
 """
 
 from __future__ import annotations
 
+import functools
+import heapq
+
 import torch
-from flashinfer.gdn_kernels import cp_delta_rule_dsl_sm120
-from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
-    _ceil_div,
-    choose_cp_chunk_len_host,
-    cp_short_workload_ratio_host,
-    should_use_cp_host,
-)
-from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
+from flashinfer.utils import get_device_sm_count
 
-from ._fi_delta_rule_sm120 import run as _run_non_cp
-from ._fi_delta_rule_sm120 import vsplit_pays_off
+from ._fi_delta_rule_sm120 import run as _run_delta_rule
 
-#: Fewest chunks of the longest sequence at which CP beats the non-CP kernel on SM120.
-CP_SM120_MIN_CHUNKS_PER_SEQ = 3
+#: Fitted CTA durations on RTX PRO 6000 in microseconds: (per CTA, per 64-token chunk of
+#: its sequence). Setup: 48 v heads with 128 x 128 fp32 states, cold L2. A fully fused
+#: CTA owns one (sequence, head) and all 128 value rows of its state; a V-split x2 CTA
+#: owns 64 of them, so it loads and stores half the state (about half the fixed cost).
+#: The fit covers 36 batches of 1-21 sequences, 1-8192 tokens each and at most 8192 in
+#: all. Relative RMS error on the kernel time: 4.8 % (fused) and 7.6 % (V-split); 3.3 %
+#: and 2.5 % over the 31 batches of 2048 tokens or more. It picks the faster kernel in
+#: all 36 batches, and in 35 of 36 when each is left out of the fit. The miss is 8
+#: one-token contexts: 65 vs 53 us.
+FUSED_CTA_US = (19.3, 5.61)
+VSPLIT_CTA_US = (8.8, 4.19)
 
 
-def sm120_cp_pays_off_host(
-    max_seqlen: int,
-    num_heads: int,
-    num_sms: int,
-    device_capability: tuple[int, int] | None = None,
-    total_seqlen: int | None = None,
-    num_seqs: int = 1,
-    device_name: str = "",
-) -> bool:
-    """SM120 wave-aware CP gate for head counts outside the short heuristic.
+def makespan_us(
+    seqlens: tuple[int, ...], ctas_per_seq: int, cta_us: tuple[float, float], num_sms: int
+) -> float:
+    """When the last CTA of a sequence-major grid finishes: one CTA per SM, each started
+    on the first SM to free up, in launch order (list scheduling, as the block
+    scheduler hands out a grid)."""
+    per_cta, per_chunk = cta_us
+    free = [(0.0, num_sms)]  # (when a group of SMs frees up, how many)
+    end = 0.0
+    for n in seqlens:
+        duration = per_cta + per_chunk * -(-n // 64)
+        need = ctas_per_seq
+        while need:
+            t, sms = heapq.heappop(free)
+            take = min(sms, need)
+            if sms > take:
+                heapq.heappush(free, (t, sms - take))
+            heapq.heappush(free, (t + duration, take))
+            end = max(end, t + duration)
+            need -= take
+    return end
 
-    With more than ``CP_SM120_SHORT_HEURISTIC_MAX_HEADS`` heads the CP chunk length
-    targets one wave of ``num_sms // num_heads`` chunks. When that split leaves the
-    longest sequence with fewer than ``CP_SM120_MIN_CHUNKS_PER_SEQ`` chunks, the fixed
-    T-precompute / MN / fixup cost is not recovered and the non-CP kernel (one CTA per
-    (seq, head), single wave) is faster. Measured on RTX PRO 6000 (188 SMs), 48 heads,
-    1 sequence, cold L2: non-CP vs CP 0.070/0.134 ms at 512 tokens, 0.111/0.152 ms at
-    1024, 0.197/0.247 ms at 2048 (2 chunks); CP wins from 3 chunks on (0.281/0.273 ms
-    at 3072, 0.709/0.656 ms at 8192).
+
+@functools.lru_cache(maxsize=4096)
+def plan(seqlens: tuple[int, ...], num_sab_heads: int, num_sms: int) -> str:
+    """Which kernel a call runs: ``"vsplit"`` or ``"fused"``. Pure host logic, cached per
+    step shape (every GDN layer of a step asks with the same arguments).
+
+    V-split x2 needs one sequence's doubled grid to fit in a wave (``2 * heads <= SMs``).
+    When it does, the kernel with the shorter modeled makespan runs. Measured kernel
+    times (ms):
+
+    * One long sequence leaves most SMs idle under the fully fused kernel's ``heads``
+      CTAs, so V-split wins: 8192 tokens, 0.518 vs 0.707.
+    * V-split also wins while the doubled grid still fits a wave or one sequence
+      dominates: [6144, 2048], 0.410 vs 0.547; [8128, 2], 0.520 vs 0.712.
+    * When several sequences are of similar length, the doubled grid spills into a
+      second wave and the fully fused kernel wins: [4096, 4096], 0.378 vs 0.549;
+      [2048] x 4, 0.408 vs 0.438.
     """
-    if device_capability is None or device_capability[0] != 12:
-        return True
-    if cp_short_workload_ratio_host(device_capability, num_heads) is not None:
-        return True
-    chunk_len = choose_cp_chunk_len_host(
-        max_seqlen,
-        num_heads,
-        num_sms,
-        device_capability=device_capability,
-        total_seqlen=total_seqlen,
-        num_seqs=num_seqs,
-        device_name=device_name,
-    )
-    return _ceil_div(max_seqlen, chunk_len) >= CP_SM120_MIN_CHUNKS_PER_SEQ
-
-
-def plan(
-    num_seqs: int,
-    total_seqlen: int,
-    num_long_seqs: int,
-    num_sab_heads: int,
-    num_sms: int,
-    device_name: str,
-    device_capability: tuple[int, int],
-) -> str:
-    """Which kernel a call runs: ``"cp"``, ``"vsplit"`` or ``"fused"``. Pure host logic.
-
-    CP when FlashInfer's parallelism heuristic picks it (``num_seqs * heads`` below
-    the card's threshold: a third of the SMs on a GDDR card) and the wave-aware gate
-    agrees -- evaluated, as the CP launch itself does, with the total token count as
-    the longest sequence. Otherwise the non-CP kernel, V-split x2 when the long
-    sequences' doubled grid still fits one wave."""
-    use_cp = should_use_cp_host(
-        num_seqs * num_sab_heads, num_sms, device_name, device_capability=device_capability
-    ) and sm120_cp_pays_off_host(
-        total_seqlen,
-        num_sab_heads,
-        num_sms,
-        device_capability=device_capability,
-        total_seqlen=total_seqlen,
-        num_seqs=num_seqs,
-        device_name=device_name,
-    )
-    if use_cp:
-        return "cp"
-    if vsplit_pays_off(num_seqs, num_long_seqs, num_sab_heads, num_sms):
-        return "vsplit"
-    return "fused"
+    if 2 * num_sab_heads > num_sms:
+        return "fused"
+    vsplit = makespan_us(seqlens, 2 * num_sab_heads, VSPLIT_CTA_US, num_sms)
+    fused = makespan_us(seqlens, num_sab_heads, FUSED_CTA_US, num_sms)
+    return "vsplit" if vsplit < fused else "fused"
 
 
 def chunk_gated_delta_rule_sm120(
@@ -124,39 +112,19 @@ def chunk_gated_delta_rule_sm120(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     scale: float,
-    num_long_seqs: int,
+    seqlens: tuple[int, ...],
 ) -> None:
-    """Writes ``o`` ``[T, HV, V]`` and ``final_state`` ``[N, HV, V, K]`` fp32 from packed
-    contiguous q/k/v ``[T, H, D]``, linear-space ``alpha`` and ``beta`` ``[T, HV]`` fp32,
-    ``initial_state`` ``[N, HV, V, K]`` fp32 and int64 ``cu_seqlens`` ``[N + 1]``."""
-    device = q.device
-    num_seqs = cu_seqlens.shape[0] - 1
-    total_seqlen = q.shape[0]
-    route = plan(
-        num_seqs,
-        total_seqlen,
-        num_long_seqs,
-        max(q.shape[1], v.shape[1]),
-        get_device_sm_count(device),
-        get_device_name(device),
-        get_compute_capability(device),
-    )
-    if route == "cp":
-        cp_delta_rule_dsl_sm120(
-            o,
-            final_state,
-            q,
-            k,
-            v,
-            alpha,
-            beta,
-            cu_seqlens,
-            scale,
-            initial_state=initial_state,
-            max_seqlen=total_seqlen,
-        )
-        return
-    _run_non_cp(
+    """Writes ``o`` ``[T, HV, V]`` and ``final_state`` ``[N, HV, V, K]`` fp32. Inputs:
+
+    * packed contiguous q/k/v ``[T, H, D]``;
+    * linear-space ``alpha`` and ``beta`` ``[T, HV]`` fp32;
+    * ``initial_state`` ``[N, HV, V, K]`` fp32;
+    * int64 ``cu_seqlens`` ``[N + 1]``;
+    * ``seqlens``, the N lengths on the host (``cu_seqlens``' differences), which
+      choose the kernel.
+    """
+    route = plan(tuple(seqlens), max(q.shape[1], v.shape[1]), get_device_sm_count(q.device))
+    _run_delta_rule(
         o,
         final_state,
         q,
@@ -167,5 +135,5 @@ def chunk_gated_delta_rule_sm120(
         beta,
         cu_seqlens.to(torch.int64),
         scale,
-        num_long_seqs,
+        vsplit=route == "vsplit",
     )

@@ -5,9 +5,9 @@ the GDN prefill core.
 
 One call: ``g -> exp(g)``; a Triton gather that dequantizes the named slots into a
 packed fp32 ``[N, HV, V, K]`` buffer (``_gdn_state_q8``); FlashInfer's SM120 CuTe-DSL
-chunked kernel with fp32 initial and final states -- context-parallel, V-split x2 or
-fully fused, chosen on the host (``_fi_gdn_prefill``); a Triton scatter that requantizes
-the final states into the same slots.
+chunked kernel with fp32 initial and final states -- V-split x2 or fully fused, chosen
+on the host from the context lengths (``_fi_gdn_prefill``); a Triton scatter that
+requantizes the final states into the same slots.
 """
 
 from __future__ import annotations
@@ -47,7 +47,8 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
 
     computed 64 tokens at a time on tensor cores (WY form, bf16 operands); then
     `pool[slots[n]] = quant(h_final)`. `g` is in log space, q/k already L2-normalized
-    (the one-pass front end's outputs); `cu_seqlens` splits the row.
+    (the one-pass front end's outputs); `cu_seqlens` splits the row and `seqlens` repeats
+    its lengths on the host.
 
     Fusion boundary: gate exponentiation, the slots' dequantize-gather, the recurrence,
     the output, the requantize-scatter. q/k/v/g/beta preparation, the slot reset and
@@ -63,8 +64,19 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     # i.e. reset, slot). q/k unit-norm bf16, g log-space and beta fp32, as the one-pass
     # front end emits them; `out` the leading rows of a [1, T, 48, 128] step output.
     CELLS: tuple[Cell, ...] = (
-        _cell("1 x 2048 context: V-split x2 (two CP chunks would not pay)", (2048,), "vsplit"),
-        _cell("1 x 8192 context: context-parallel, 3 chunks of 3072", (8192,), "cp"),
+        _cell("1 x 2048 context: V-split x2", (2048,), "vsplit"),
+        _cell("1 x 8192 context: V-split x2", (8192,), "vsplit"),
+        _cell("contexts [6144, 2048]: V-split x2 over both", (6144, 2048), "vsplit"),
+        _cell(
+            "contexts [8000, 127, 64, 1], one long and short riders: V-split x2",
+            (8000, 127, 64, 1),
+            "vsplit",
+        ),
+        _cell(
+            "contexts [4096, 4096]: fully fused (V-split would spill a wave)",
+            (4096, 4096),
+            "fused",
+        ),
         _cell(
             "a mixed step at concurrency 64, contexts [2048, 2048, 2048, 1920]: fully fused, "
             "coalesced pool",
@@ -80,9 +92,9 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
 
     note = """
     Metadata consumed: `slots` (the context requests' int32 state indices,
-    `state_indices_p`), `cu_seqlens` (int64 `query_start_loc_long[:N + 1]`),
-    `num_long_seqs` (host int: the context count N -- decode riders of a mixed step run
-    `gdn_decode_t1`, never this op, so every sequence here can be long).
+    `state_indices_p`), `cu_seqlens` (int64 `query_start_loc_long[:N + 1]`), `seqlens`
+    (the same N lengths as a host tuple, the step's `seq_lens[:N]`; decode riders of a
+    mixed step run `gdn_decode_t1`, never this op).
 
     Call site (modeling): q, k `[1, P, 16, 128]`, v `[1, P, 48, 128]`, g and beta
     `[1, P, 48]` fp32 straight from `gdn_prefill_onepass`; the layer's whole int8 pool
@@ -90,13 +102,16 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     `[1, T, 48, 128]` step output. No workspace: the fp32 state copies are allocated
     per call (2 x 3 MiB per sequence).
 
-    Kernel choice (`_fi_gdn_prefill.plan`, host ints only): CP iff FlashInfer's
-    parallelism heuristic picks it (on a GDDR card `N * 48 * 3 < SMs`: one sequence on
-    188 SMs) and the wave-aware gate agrees, `ceil(P / chunk_len) >= 3` with
-    `chunk_len` the CP launch's own one-wave split of the P tokens (2048 tokens -> 2
-    chunks of 1024: non-CP; 3072 -> 3 chunks: CP); otherwise non-CP, V-split x2 iff
-    `num_long_seqs * 48 * 2 <= SMs` (one sequence), else fully fused. V-split and fully
-    fused are bitwise equal; CP sums in another order.
+    Kernel choice (`_fi_gdn_prefill.plan`, host only, cached per `seqlens`): FlashInfer's
+    fully fused kernel (one CTA per sequence and head) or V-split x2 (two CTAs of 64
+    value rows, each taking ~0.74x a fully fused CTA's time on a long context),
+    whichever finishes its grid first (sequence-major, list-scheduled on the SMs under
+    fitted CTA costs). One context, or one that dominates the step, takes V-split (8192
+    tokens: 0.518 vs 0.707 ms); contexts of similar length whose doubled grid spills a
+    wave take fully fused ([4096, 4096]: 0.378 vs 0.549 ms). The two are bitwise equal.
+    FlashInfer's context-parallel kernel is not used: V-split beats it on one sequence
+    (0.518 vs 0.655 ms at 8192 tokens), and FlashInfer takes it for nothing else on a
+    GDDR card.
 
     Pool contract: as `gdn_decode_t1` (int8-typed `[S, 48, 260, 128]`, 16-byte aligned
     slots, any slot stride). The gather / scatter address `slot * stride(0)` in int64.
@@ -124,7 +139,7 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         pool: torch.Tensor,
         slots: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        num_long_seqs: int,
+        seqlens: tuple[int, ...],
         out: torch.Tensor,
     ) -> torch.Tensor:
         q3 = q.squeeze(0).contiguous()
@@ -145,7 +160,7 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
             initial,
             cu_seqlens,
             1.0 / math.sqrt(q3.shape[2]),
-            num_long_seqs,
+            seqlens,
         )
         q8_quant_scatter(final, pool, slots)
         return out
@@ -160,13 +175,13 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         pool: torch.Tensor,
         slots: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        num_long_seqs: int,
+        seqlens: tuple[int, ...],
         out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`(o, pool_after)`: the float64 token-at-a-time recurrence from the dequantized
         slots (all sequences stepped in lockstep), `o` rounded once to `q.dtype`, the
         final states quantized into a copy of the pool. Mutates nothing; `out` and
-        `num_long_seqs` are ignored (they choose where results land and the launch)."""
+        `seqlens` are ignored (they choose where results land and the launch)."""
         dt = torch.float64
         rep = v.shape[2] // q.shape[2]
         scale = q.shape[3] ** -0.5
@@ -202,7 +217,7 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         pool: torch.Tensor,
         slots: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        num_long_seqs: int,
+        seqlens: tuple[int, ...],
         out: torch.Tensor,
     ) -> None:
         _, total, hk, kd = q.shape
@@ -230,6 +245,9 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         bounds = cu_seqlens.tolist()
         assert bounds[0] == 0 and bounds[-1] == total, "cu_seqlens must cover q's T rows"
         assert all(e >= s for s, e in zip(bounds[:-1], bounds[1:])), "cu_seqlens nondecreasing"
+        assert tuple(seqlens) == tuple(e - s for s, e in zip(bounds[:-1], bounds[1:])), (
+            "seqlens must be cu_seqlens' lengths: they choose the launch"
+        )
         assert (
             slots.dtype == torch.int32 and slots.shape == (num_seqs,) and slots.is_contiguous()
         ), "slots int32 contiguous [N]"

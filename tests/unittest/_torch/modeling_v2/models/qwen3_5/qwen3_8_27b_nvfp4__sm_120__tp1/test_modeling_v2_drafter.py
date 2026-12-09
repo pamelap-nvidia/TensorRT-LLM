@@ -283,6 +283,7 @@ def test_draft_attention_on_prefill_step(monkeypatch):
         num_prefill_tokens=n,
         num_prefills=2,
         num_decodes=0,
+        ctx_lens=(5, 3),
         attn=attn,
         verify=None,
         si_p=None,

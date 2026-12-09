@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """SM120 chunked gated-delta-rule prefill, non-context-parallel: FlashInfer's fully
-fused kernel, or its V-split x2 variant when one long sequence leaves the GPU idle.
+fused kernel, or its V-split x2 variant, which doubles the grid for steps whose fully
+fused grid would leave SMs idle.
 
 ``_VSplitDeltaRuleSm120`` subclasses FlashInfer's ``_FullyFusedDeltaRuleSm120``
 (flashinfer-ai/flashinfer commit 69ff11fc4954396d98326656dc85debd2223f637,
@@ -26,9 +27,8 @@ fused kernel's per-warp shape (16 V rows x the full reduction) and V is never a
 reduction dimension, so ``o`` and the final state are bitwise the fully fused
 kernel's. KK^T / inverse / QK^T are recomputed identically by both halves.
 
-``run`` launches it when ``vsplit_pays_off`` (the long sequences' doubled CTAs still
-fit one wave), else the installed fully fused launcher. fp32 packed initial and
-final states, no checkpoints.
+``run`` launches it when told to (``_fi_gdn_prefill.plan`` chooses), else the installed
+fully fused launcher. fp32 packed initial and final states, no checkpoints.
 """
 
 from __future__ import annotations
@@ -1556,17 +1556,6 @@ class _VSplitDeltaRuleSm120(_FullyFusedDeltaRuleSm120):
                 )
 
 
-def vsplit_pays_off(num_seqs: int, num_long_seqs: int, num_sab_heads: int, sm_count: int) -> bool:
-    """Whether the V-split x2 kernel runs: it doubles the grid to 2 CTAs per (sequence,
-    head) and pays only while the long sequences' CTAs still fit in one wave. Sequences
-    of one token are short CTAs and are not counted (``num_long_seqs`` bounds the
-    rest). At 48 heads on 188 SMs: exactly one long sequence."""
-    n_long = min(int(num_long_seqs), num_seqs)
-    if n_long < 1:
-        return False
-    return n_long * num_sab_heads * 2 <= sm_count
-
-
 def run(
     o: torch.Tensor,  # (total_seqlen, num_o_heads, D) fp16/bf16, output
     state: torch.Tensor,  # (num_seqs, num_sab_heads, D, D) fp32, output
@@ -1578,10 +1567,11 @@ def run(
     beta: torch.Tensor,  # (total_seqlen, num_sab_heads) fp32
     cu_seqlens: torch.Tensor,  # (num_seqs + 1,) int64
     scale: float,
-    num_long_seqs: int,
+    vsplit: bool,
 ) -> None:
-    """The non-CP prefill: V-split x2 when ``vsplit_pays_off``, else the installed
-    fully fused launcher (``delta_rule_prefill_dsl``), with the same arguments."""
+    """The non-CP prefill: V-split x2 when ``vsplit`` (and the heads are 128 wide), else
+    the installed fully fused launcher (``delta_rule_prefill_dsl``) with the same
+    arguments. Both write bitwise the same ``o`` and ``state``."""
     import cuda.bindings.driver as cuda_driver
 
     D = q.shape[-1]
@@ -1591,9 +1581,7 @@ def run(
     num_v_heads = v.shape[1]
     num_sab_heads = max(num_q_heads, num_v_heads)
 
-    if D != 128 or not vsplit_pays_off(
-        num_seqs, num_long_seqs, num_sab_heads, get_device_sm_count(q.device)
-    ):
+    if not vsplit or D != 128:
         _fully_fused_prefill(o, state, q, k, v, init_state, alpha, beta, cu_seqlens, scale)
         return
 

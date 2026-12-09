@@ -994,13 +994,15 @@ class _PrefillStep(NamedTuple):
     rows the forward runs over: `n`, or the breakable prefill CUDA graph bucket the step was
     padded to. A new one replaces it every step, so no break reads a previous step's.
     `attn` is the context FMHA's arguments; on a mixed step under speculation `verify` is the
-    verify rows' SPEC_DEC arguments (the first attention layer adds their per-row tensors)."""
+    verify rows' SPEC_DEC arguments (the first attention layer adds their per-row tensors).
+    `ctx_lens` is the contexts' row counts on the host (they choose the GDN prefill kernel)."""
 
     num_tokens: int
     physical_tokens: int
     num_prefill_tokens: int
     num_prefills: int
     num_decodes: int
+    ctx_lens: tuple[int, ...]
     attn: dict
     verify: dict | None
     si_p: torch.Tensor
@@ -1062,7 +1064,7 @@ class PrefillTarget:
         # a masked no-op; the host copy says so without a sync.
         all_initial = bool(mm.has_initial_states_cpu[:num_prefills].all())
 
-        ctx_lens = md.seq_lens[:num_prefills].tolist()
+        ctx_lens = tuple(md.seq_lens[:num_prefills].tolist())
         num_q_tiles = (max(ctx_lens) + _FMHA_Q_TILE - 1) // _FMHA_Q_TILE
         # Without context logits only each context's last row of the final layer is read;
         # when every context ends in the same last q-tile, the leading q-tiles of the final
@@ -1143,6 +1145,7 @@ class PrefillTarget:
             num_prefill_tokens=num_prefill_tokens,
             num_prefills=num_prefills,
             num_decodes=num_decodes,
+            ctx_lens=ctx_lens,
             attn=attn,
             verify=verify,
             si_p=si_p,
@@ -1399,7 +1402,7 @@ class PrefillTarget:
             w[f"l{i}_dt_bias"],
         )
         flashinfer_chunk_gated_delta_rule_q8(
-            q, k, v, g, beta, ssm, step.si_p, step.qsl_long_p, step.num_prefills, out[:, :P]
+            q, k, v, g, beta, ssm, step.si_p, step.qsl_long_p, step.ctx_lens, out[:, :P]
         )
         out[:, n:].zero_()
 
