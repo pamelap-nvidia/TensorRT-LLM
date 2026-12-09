@@ -47,6 +47,14 @@ set_property(
     APPEND
   PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
 
+# The fused GDN prefill core is built with fast math, as it was validated (its
+# exponentials are __expf intrinsics; fast math adds flush-to-zero).
+set_property(
+  SOURCE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_8_27b_nvfp4__sm_120__tp1/csrc/gdnPrefillCoreSm120.cu"
+    APPEND
+  PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
+
 # The SM120 e4m3 head-256 context FMHA (fmha/) is built from target-private
 # copies of the fmha_v2 pieces it changes plus the stock fmha_v2 headers, with
 # the defines the stock FMHA kernels use

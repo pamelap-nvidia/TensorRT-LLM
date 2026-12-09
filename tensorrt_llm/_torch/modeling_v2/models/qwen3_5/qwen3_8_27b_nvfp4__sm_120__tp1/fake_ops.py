@@ -4,10 +4,10 @@
 
 The cuda-core W4A16 GEMV (plain and with the fused conv1d update), the cuda-core
 W4A4 NVFP4 GEMM for decode rows, the Marlin W4A16 NVFP4 GEMM, the SM120 gate_up
-GEMM with the SwiGLU + NVFP4 epilogue, the attention ops, and the test-only entry of the
-SM120 e4m3 head-256 context FMHA (csrc/fmha/). The loader imports this module right
-after the target is found in the family library, so a fake for an op the library
-does not define fails the load.
+GEMM with the SwiGLU + NVFP4 epilogue, the attention ops, the fused GDN prefill core,
+and the test-only entry of the SM120 e4m3 head-256 context FMHA (csrc/fmha/). The
+loader imports this module right after the target is found in the family library, so
+a fake for an op the library does not define fails the load.
 """
 
 import torch
@@ -112,6 +112,19 @@ def _context_fmha_sm120_tma_test(
 ):
     # FP8 q [T, 24, 256] -> BF16 [T, 24, 256].
     return q.new_empty(q.shape, dtype=torch.bfloat16)
+
+
+@torch.library.register_fake(f"{_NS}::gdn_prefill_core")
+def _gdn_prefill_core(q, k, v, g, beta, h0, h1, cu_seqlens, o, workspace, ring, scale):
+    # Writes h1, o and the workspace in place.
+    return None
+
+
+@torch.library.register_fake(f"{_NS}::gdn_prefill_core_workspace_bytes")
+def _gdn_prefill_core_workspace_bytes(ring):
+    # A host-side sizing query, called once per device when its workspace is allocated;
+    # never traced.
+    raise NotImplementedError("gdn_prefill_core_workspace_bytes is a host-side query")
 
 
 @torch.library.register_fake(f"{_NS}::attention_sm120_workspace_bytes")

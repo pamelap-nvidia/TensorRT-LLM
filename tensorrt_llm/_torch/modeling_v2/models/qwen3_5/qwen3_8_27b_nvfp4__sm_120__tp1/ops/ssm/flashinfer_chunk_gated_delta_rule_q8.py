@@ -3,11 +3,12 @@
 """Chunked gated delta rule over whole context sequences, their states in the quantized pool:
 the GDN prefill core.
 
-One call: ``g -> exp(g)``; a Triton gather that dequantizes the named slots into a
-packed fp32 ``[N, HV, V, K]`` buffer (``_gdn_state_q8``); FlashInfer's SM120 CuTe-DSL
-chunked kernel with fp32 initial and final states -- V-split x2 or fully fused, chosen
-on the host from the context lengths (``_fi_gdn_prefill``); a Triton scatter that
-requantizes the final states into the same slots.
+One call: a Triton gather that dequantizes the named slots into a packed fp32
+``[N, HV, V, K]`` buffer (``_gdn_state_q8``); a chunked kernel with fp32 initial and
+final states, chosen on the host from the context lengths (``_fi_gdn_prefill``): the
+target's fused GDN prefill core, or FlashInfer's SM120 CuTe-DSL kernel, V-split x2 or
+fully fused, on ``exp(g)``; a Triton scatter that requantizes the final states into the
+same slots. (The name predates the core.)
 """
 
 from __future__ import annotations
@@ -50,9 +51,9 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     (the one-pass front end's outputs); `cu_seqlens` splits the row and `seqlens` repeats
     its lengths on the host.
 
-    Fusion boundary: gate exponentiation, the slots' dequantize-gather, the recurrence,
-    the output, the requantize-scatter. q/k/v/g/beta preparation, the slot reset and
-    the gated norm on `o` are the caller's.
+    Fusion boundary: the slots' dequantize-gather, the recurrence (with the gates'
+    exponentiation), the output, the requantize-scatter. q/k/v/g/beta preparation, the
+    slot reset and the gated norm on `o` are the caller's.
 
     Returns `out` `[1, T, HV, V]` bf16, written in place.
     """
@@ -60,20 +61,26 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     ARCHS = frozenset({Arch.SM_120})
 
     # spec: seqlens; route (the kernel `_fi_gdn_prefill.plan` picks on a 188-SM RTX PRO
-    # 6000); pool ("compact" | "coalesced"); zero_slot (sequence 0 starts from a zeroed,
-    # i.e. reset, slot). q/k unit-norm bf16, g log-space and beta fp32, as the one-pass
-    # front end emits them; `out` the leading rows of a [1, T, 48, 128] step output.
+    # 6000: "core", "vsplit" or "fused"); pool ("compact" | "coalesced"); zero_slot
+    # (sequence 0 starts from a zeroed, i.e. reset, slot). q/k unit-norm bf16, g log-space
+    # and beta fp32, as the one-pass front end emits them; `out` the leading rows of a
+    # [1, T, 48, 128] step output.
     CELLS: tuple[Cell, ...] = (
-        _cell("1 x 2048 context: V-split x2", (2048,), "vsplit"),
-        _cell("1 x 8192 context: V-split x2", (8192,), "vsplit"),
-        _cell("contexts [6144, 2048]: V-split x2 over both", (6144, 2048), "vsplit"),
+        _cell("1 x 2048 context: the fused GDN core", (2048,), "core"),
+        _cell("1 x 8192 context: the fused GDN core", (8192,), "core"),
         _cell(
-            "contexts [8000, 127, 64, 1], one long and short riders: V-split x2",
+            "contexts [8000, 127, 64, 1], one long and short riders: the fused GDN core",
             (8000, 127, 64, 1),
+            "core",
+        ),
+        _cell(
+            "contexts [4000, 2000, 1000, 1000]: V-split x2 over all four",
+            (4000, 2000, 1000, 1000),
             "vsplit",
         ),
         _cell(
-            "contexts [4096, 4096]: fully fused (V-split would spill a wave)",
+            "contexts [4096, 4096]: fully fused (V-split would spill a wave, the core "
+            "runs them in series)",
             (4096, 4096),
             "fused",
         ),
@@ -99,19 +106,29 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     Call site (modeling): q, k `[1, P, 16, 128]`, v `[1, P, 48, 128]`, g and beta
     `[1, P, 48]` fp32 straight from `gdn_prefill_onepass`; the layer's whole int8 pool
     unsliced; `out` = `output[:, :P]`, the context rows of the contiguous
-    `[1, T, 48, 128]` step output. No workspace: the fp32 state copies are allocated
-    per call (2 x 3 MiB per sequence).
+    `[1, T, 48, 128]` step output. The fp32 state copies are allocated per call (2 x 3
+    MiB per sequence); the core's operand ring (about 15 MiB) once per device, by the
+    first call that takes the core.
 
-    Kernel choice (`_fi_gdn_prefill.plan`, host only, cached per `seqlens`): FlashInfer's
-    fully fused kernel (one CTA per sequence and head) or V-split x2 (two CTAs of 64
-    value rows, each taking ~0.74x a fully fused CTA's time on a long context),
-    whichever finishes its grid first (sequence-major, list-scheduled on the SMs under
-    fitted CTA costs). One context, or one that dominates the step, takes V-split (8192
-    tokens: 0.518 vs 0.707 ms); contexts of similar length whose doubled grid spills a
-    wave take fully fused ([4096, 4096]: 0.378 vs 0.549 ms). The two are bitwise equal.
-    FlashInfer's context-parallel kernel is not used: V-split beats it on one sequence
-    (0.518 vs 0.655 ms at 8192 tokens), and FlashInfer takes it for nothing else on a
-    GDDR card.
+    Kernel choice (`_fi_gdn_prefill.plan`, host only, cached per `seqlens`), whichever a
+    fitted cost model says finishes first:
+
+    * the fused GDN prefill core (`native_ops.gdn_prefill_core`): one persistent kernel
+      whose 96 state CTAs step through the chunks of all contexts in order, fed by aux
+      CTAs on the other SMs through an operand ring in L2. Its time grows with the step's
+      chunks, however they split into contexts, plus a little per context.
+    * FlashInfer's fully fused kernel (one CTA per sequence and head) or V-split x2 (two
+      CTAs of 64 value rows, each taking ~0.74x a fully fused CTA's time on a long
+      context), modeled as their grids list-scheduled on the SMs under fitted CTA costs.
+
+    One context of 2048+ tokens, or one that dominates the step, takes the core (8192
+    tokens: 0.400 ms, vs 0.520 for V-split and 0.692 for fully fused, cold L2); contexts
+    of similar length take FlashInfer, which runs them in parallel ([4096, 4096]: 0.365
+    ms fully fused, 0.417 for the core); short ones V-split (1024 tokens: 0.083 ms). Fully
+    fused and V-split are bitwise equal; the core sums in another order (within the same
+    band of the float64 recurrence). FlashInfer's context-parallel kernel is not used:
+    V-split beats it on one sequence (0.518 vs 0.655 ms at 8192 tokens), and FlashInfer
+    takes it for nothing else on a GDDR card.
 
     Pool contract: as `gdn_decode_t1` (int8-typed `[S, 48, 260, 128]`, 16-byte aligned
     slots, any slot stride). The gather / scatter address `slot * stride(0)` in int64.
@@ -120,9 +137,10 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
     the chunked recurrence with bf16 MMA operands and fp32 state, `o` rounded to bf16,
     the final states requantized once per row (int16, `amax / 32767`).
 
-    JIT and streams: the first call per kernel variant compiles in-process (seconds);
-    FlashInfer keeps one TMA descriptor workspace per device, so two streams must not
-    run this op concurrently.
+    JIT and streams: the first call per FlashInfer kernel variant compiles in-process
+    (seconds). FlashInfer keeps one TMA descriptor workspace per device and the core one
+    operand ring, so two streams must not run this op concurrently. The core is a
+    cooperative launch over all SMs.
 
     Not checked by the op (is_valid covers it): slot ids unique and in range (two
     sequences sharing a slot leave its final state nondeterministic), the pool format,
@@ -145,8 +163,8 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
         q3 = q.squeeze(0).contiguous()
         k3 = k.squeeze(0).contiguous()
         v3 = v.squeeze(0).contiguous()
-        alpha = torch.exp(g.squeeze(0))
-        beta2 = beta.squeeze(0).to(torch.float32)
+        g2 = g.squeeze(0).contiguous()
+        beta2 = beta.squeeze(0).to(torch.float32).contiguous()
         initial = q8_gather_dequant(pool, slots, v3.shape[2])
         final = torch.empty_like(initial)
         chunk_gated_delta_rule_sm120(
@@ -155,7 +173,7 @@ class FlashinferChunkGatedDeltaRuleQ8(OpWrapper):
             q3,
             k3,
             v3,
-            alpha,
+            g2,
             beta2,
             initial,
             cu_seqlens,

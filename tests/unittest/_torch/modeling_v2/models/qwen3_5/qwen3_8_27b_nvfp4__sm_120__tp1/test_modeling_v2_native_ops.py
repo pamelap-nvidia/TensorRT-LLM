@@ -15,16 +15,20 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tensorrt_llm._torch.modeling_v2._native import namespace_of
-from tensorrt_llm._torch.modeling_v2.models.qwen3_5 import (
-    qwen3_8_27b_nvfp4__sm_120__tp1 as target,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5 import qwen3_8_27b_nvfp4__sm_120__tp1 as target
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(
     get_sm_version() != 120, reason="the qwen3_5 family library is built for sm_120f only"
 )
 
-_OPS = ("nvfp4_w4a16_gemv", "nvfp4_w4a16_gemv_conv", "nvfp4_gate_up_swiglu_nvfp4")
+_OPS = (
+    "nvfp4_w4a16_gemv",
+    "nvfp4_w4a16_gemv_conv",
+    "nvfp4_gate_up_swiglu_nvfp4",
+    "gdn_prefill_core",
+    "gdn_prefill_core_workspace_bytes",
+)
 
 
 def test_ops_live_in_the_target_namespace():

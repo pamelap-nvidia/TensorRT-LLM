@@ -17,10 +17,11 @@ g < 0, beta a sigmoid):
   the int8 pool's rounding band, ~2.2% of the row norm, hid it.)
 * slots the call did not name bitwise; `out` written in place.
 
-At 188 SMs the cell's kernel (V-split x2 / fully fused) is asserted from the host plan.
-Then the properties: V-split bitwise the fully fused kernel, the plan's cut points (host
-only), and the guards on shared slot ids and on host lengths that disagree with
-`cu_seqlens`.
+At 188 SMs the cell's kernel (the fused GDN core / V-split x2 / fully fused) is asserted
+from the host plan. Then the properties: the core on the batches it treats specially
+(short, partial-chunk and empty contexts, 64 contexts) against the same reference,
+V-split bitwise the fully fused kernel, the plan's cut points and candidates (host only),
+and the guards on shared slot ids and on host lengths that disagree with `cu_seqlens`.
 """
 
 import zlib
@@ -107,7 +108,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     seqlens = cell.spec["seqlens"]
     # The route this GPU takes for the cell, planned from its SM count as the op does.
     sms = get_device_sm_count(torch.device(DEV))
-    route = fgp.plan(tuple(seqlens), HV, sms)
+    route = fgp.plan(tuple(seqlens), HV, sms, True)
     if sms == _RTX_PRO_6000_SMS:  # the card the routes are written for: a wrong one fails
         assert route == cell.spec["route"], (route, cell.spec["route"])
     elif route != cell.spec["route"]:
@@ -131,6 +132,33 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
         assert torch.equal(extras["backing"][:, 1:], extras["neighbors"]), (
             "another layer's states were written"
         )
+
+
+@pytest.mark.parametrize(
+    "seqlens",
+    [(1,), (65,), (64, 0, 130), (0, 0, 64), (1, 1, 1, 2, 3, 200, 0, 70), (128,) * 64],
+    ids=["1", "65", "64+0+130", "0+0+64", "8-ragged-with-empties", "64x128"],
+)
+def test_core_edge_batches(seqlens, monkeypatch) -> None:
+    """The core, forced past the plan, on what its chunk table and operand ring treat
+    specially: a context shorter than a chunk, a partial last chunk, empty contexts (their
+    slots requantized from the initial states), 64 contexts; checked as the cells are."""
+    if get_device_sm_count(torch.device(DEV)) <= 96:
+        pytest.skip("the core needs more than its 96 state CTAs' SMs")
+    args, extras = _build(dict(seqlens=seqlens), seed=zlib.crc32(str(seqlens).encode()))
+    pool = args[5]
+    pool_before = pool.clone()
+    tail_before = extras["step_out"][:, sum(seqlens) :].clone()
+    ref_o, ref_pool = op.reference(*args)
+    monkeypatch.setattr(fgp, "plan", lambda *_a: "core")
+
+    o = op(*args)
+
+    assert torch.equal(extras["step_out"][:, sum(seqlens) :], tail_before), "rider rows written"
+    assert torch.isfinite(o.float()).all()
+    torch.testing.assert_close(o.float(), ref_o.float(), rtol=RTOL, atol=ATOL_OUTPUT)
+    assert_q8_rows_close(pool, ref_pool, extras["slots"], row_rel=1.5e-2, abs_slack=1e-5)
+    assert_untouched(pool, pool_before, extras["slots"])
 
 
 def _refuse_fully_fused(*_args, **_kwargs) -> None:
@@ -163,33 +191,60 @@ def test_vsplit_is_bitwise_the_fully_fused_kernel(seqlens, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "seqlens, route",
+    "seqlens, flashinfer, route",
     [
-        # Measured kernel ms (fully fused / V-split x2), RTX PRO 6000, cold L2, where known.
-        ((1,), "vsplit"),
-        ((100,), "vsplit"),
-        ((2048,), "vsplit"),  # 0.194 / 0.143
-        ((8192,), "vsplit"),  # 0.707 / 0.518
-        ((8190, 2), "vsplit"),
-        ((2, 8190), "vsplit"),
-        ((8128, 2), "vsplit"),  # 0.712 / 0.520
-        ((6144, 2048), "vsplit"),  # 0.547 / 0.410: 192 V-split CTAs, but one sequence leads
-        ((5000, 3000), "vsplit"),  # 0.454 / 0.415
-        ((7000, 1000, 64, 64), "vsplit"),  # 0.626 / 0.462
-        ((4000, 2000, 1000, 1000), "vsplit"),  # 0.387 / 0.351
-        ((4096, 4096), "fused"),  # 0.378 / 0.549: the doubled grid spills a second wave
-        ((3000, 3000, 2000), "fused"),  # 0.296 / 0.414
-        ((2048, 2048, 2048, 2048), "fused"),  # 0.408 / 0.438
-        ((2048, 2048, 2048, 1920), "fused"),
-        ((700, 1300, 64, 1), "fused"),
-        ((1024,) * 8, "fused"),  # 0.348 / 0.383
-        ((256,) * 4, "vsplit"),  # 0.098 / 0.095: short CTAs, V-split's halved fixed cost
-        ((1,) * 8, "vsplit"),  # 0.065 / 0.053
+        # Measured kernel us, RTX PRO 6000, cold L2: core / V-split x2 / fully fused.
+        ((1,), "vsplit", "vsplit"),  # 25.6 / 20.4 / 26.6
+        ((100,), "vsplit", "vsplit"),  # 32.8 / 24.6 / 34.8
+        ((1024,), "vsplit", "vsplit"),  # 89.1 / 82.9 / 108.5
+        ((2048,), "vsplit", "core"),  # 134.1 / 145.4 / 192.5
+        ((8192,), "vsplit", "core"),  # 400.4 / 520.2 / 692.2
+        ((16384,), "vsplit", "core"),  # 755.7 / 1025.0 / 1359.8
+        ((8190, 2), "vsplit", "core"),  # 416.7 / 527.3 / 696.3
+        ((2, 8190), "vsplit", "core"),
+        ((8128, 2), "vsplit", "core"),  # 414.7 / 521.2 / 688.1
+        ((4096, 64), "vsplit", "core"),  # 234.5 / 277.5 / 361.4
+        ((5000, 3000), "vsplit", "core"),  # 408.5 / 416.8 / 440.3
+        ((7000, 1000, 64, 64), "vsplit", "core"),  # 428.0 / 466.9 / 610.3
+        ((8000, 127, 64, 1), "vsplit", "core"),  # 429.0 / 522.2 / 685.1
+        ((6000, 2000, 192), "vsplit", "vsplit"),  # 421.9 / 408.5 / 522.2
+        ((4000, 2000, 1000, 1000), "vsplit", "vsplit"),  # 406.5 / 355.3 / 373.7
+        ((4096, 4096), "fused", "fused"),  # 416.7 / 548.9 / 364.5: V-split spills a wave
+        ((3000, 3000, 2000), "fused", "fused"),  # 411.6 / 413.7 / 284.6
+        ((2048, 2048, 2048, 2048), "fused", "fused"),  # 429.0 / 416.8 / 386.0
+        ((2048, 2048, 2048, 1920), "fused", "fused"),  # 408.5 / 413.7 / 380.9
+        ((700, 1300, 64, 1), "fused", "fused"),  # 152.5 / 164.9 / 146.4
+        ((1024,) * 8, "fused", "fused"),  # 447.5 / 379.9 / 334.8
+        ((128,) * 64, "fused", "fused"),  # 550.9 / 500.7 / 493.5
+        ((16384, 16384), "fused", "fused"),  # 1511.4 / 1965.1 / 1306.6
+        ((256,) * 4, "vsplit", "vsplit"),  # 97.2 / 95.2 / 88.1: the models' one miss
+        ((1,) * 8, "vsplit", "vsplit"),  # 74.8 / 56.3 / 61.4
     ],
 )
-def test_plan_cut_points(seqlens, route) -> None:
-    """The host plan at 188 SMs (pure host arithmetic)."""
-    assert fgp.plan(seqlens, HV, _RTX_PRO_6000_SMS) == route
+def test_plan_cut_points(seqlens, flashinfer, route) -> None:
+    """The host plan at 188 SMs (pure host arithmetic): among FlashInfer's two kernels, as
+    for a call without the core's shapes, and with the core. ([6144, 2048] is a tie: 414.7
+    us on the core and on V-split.)"""
+    assert fgp.plan(seqlens, HV, _RTX_PRO_6000_SMS) == flashinfer
+    assert fgp.plan(seqlens, HV, _RTX_PRO_6000_SMS, True) == route
+
+
+def test_plan_takes_the_core_only_where_it_runs(monkeypatch) -> None:
+    """The core is a candidate only for its shapes, on `CORE_MIN_SMS` SMs or more, for 1
+    to `CORE_MAX_SEQS` sequences not all empty: with its model zeroed it wins every call
+    it can take."""
+    monkeypatch.setattr(fgp, "CORE_US", (0.0, 0.0, 0.0))
+    fgp.plan.cache_clear()
+    try:
+        sms = _RTX_PRO_6000_SMS
+        assert fgp.plan((64,), HV, sms, True) == "core"
+        assert fgp.plan((64,), HV, sms, False) == "vsplit", "not the core's shapes"
+        assert fgp.plan((64,), HV, fgp.CORE_MIN_SMS - 1, True) == "vsplit"
+        assert fgp.plan((1,) * fgp.CORE_MAX_SEQS, HV, sms, True) == "core"
+        assert fgp.plan((1,) * (fgp.CORE_MAX_SEQS + 1), HV, sms, True) != "core"
+        assert fgp.plan((0, 0), HV, sms, True) != "core"
+    finally:
+        fgp.plan.cache_clear()
 
 
 def test_plan_keeps_vsplit_to_one_wave_per_sequence() -> None:
