@@ -1,0 +1,25 @@
+# One RTX PRO 6000 Blackwell Server Edition, agentic serving with long shared prefixes
+# (32k-token cached prefix, 2k new input and 256 output tokens per request); sized for up to
+# 256 concurrent requests.
+max_batch_size: 256
+max_seq_len: 40960
+enable_chunked_prefill: true
+trust_remote_code: true
+stream_interval: 10
+num_postprocess_workers: 4
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 256
+kv_cache_config:
+  dtype: fp8
+  free_gpu_memory_fraction: 0.85
+  enable_block_reuse: true
+  use_kv_cache_manager_v2: true
+  avg_seq_len: 8192
+  mamba_ssm_cache_dtype: float16
+  mamba_ssm_stochastic_rounding: true
+  mamba_ssm_philox_rounds: 5
+  mamba_state_config:
+    periodic_snapshot_interval: 4096
+  block_reuse_config:
+    enable_branch_snapshot: true

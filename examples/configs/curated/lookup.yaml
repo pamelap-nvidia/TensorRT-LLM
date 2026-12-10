@@ -14,6 +14,11 @@
   config_path: examples/configs/curated/nemotron-super-marlin.yaml
   scenario: NVFP4 on Hopper (Marlin)
   gpu_compatibility: "H100, H200"
+- model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
+  arch: NemotronHForCausalLM
+  config_path: examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml
+  scenario: Agentic long-prefix serving
+  gpu_compatibility: "RTX PRO 6000"
 - model: Qwen/Qwen3-Next-80B-A3B-Thinking
   arch: Qwen3NextForCausalLM
   config_path: examples/configs/curated/qwen3-next.yaml
