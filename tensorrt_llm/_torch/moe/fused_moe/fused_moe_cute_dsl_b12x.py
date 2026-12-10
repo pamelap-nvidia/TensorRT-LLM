@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import inspect
+import os
+import sys
 from dataclasses import replace
 
 import torch
@@ -210,6 +212,201 @@ def _patch_flashinfer_w4a16_ultra_wide_fc2_tile_validation() -> bool:
         key="flashinfer_w4a16_ultra_wide_fc2_tile_shim",
     )
     return True
+
+
+# FlashInfer's SM12x W4A16 fused MoE sizes its route block (``moe_block_size``,
+# the routed rows one CTA owns) from the mean routes per expert: 64 rows for
+# any prefill-size batch. At that height it then picks the tile that keeps the
+# most CTAs per SM. With 64 rows, the 4-stage pipeline of the tile_n=128,
+# 128-thread tile needs about 55 KB of shared memory, so on SM120 / SM121
+# (99 KB per CTA) one CTA -- four warps -- runs per SM: too few to hide the FP4
+# dequantization and mma.sync latency. With 48 rows the same tile needs about
+# 45 KB and two CTAs fit. On Nemotron-3.5-Lightning-30B-A3B (128 experts, top-6,
+# hidden 2688, padded intermediate 1920) the fused FC1+FC2 kernel is 17% faster
+# at 8192 tokens and 21% faster at 2048 tokens with 48-row blocks. The shim caps
+# a MoE shape's route block at 48 rows exactly when flashinfer's own tile
+# selection keeps more warps resident per SM at 48 rows than at 64, so a shape
+# whose 64-row tile already fills the SM (tile_n=256, 256 threads) keeps 64.
+# Decode-size batches pick blocks of 8-32 rows and are unaffected.
+# ``TRTLLM_B12X_W4A16_ROUTE_BLOCK_CAP=0`` turns the cap off.
+_W4A16_ROUTE_BLOCK_FULL = 64
+_W4A16_ROUTE_BLOCK_CAPPED = 48
+# (num_experts, top_k) -> route-block cap, or None to keep flashinfer's choice.
+_FLASHINFER_W4A16_ROUTE_BLOCK_CAPS: dict[tuple[int, int], int | None] = {}
+
+
+def _flashinfer_w4a16_resident_warps(
+    kernel,
+    *,
+    moe_block_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+    is_gated: bool,
+    top_k: int,
+    sms: int,
+    max_shared_mem: int,
+) -> int:
+    """Warps per SM flashinfer's W4A16 fused MoE keeps resident on a
+    prefill-size batch at ``moe_block_size``: the CTAs per SM of the FC1 and
+    FC2 tiles it selects (re-selected at a shared thread count when they
+    differ, as ``compile_w4a16_fused_moe`` does), times the warps per CTA."""
+    rows = 4096  # Past ~1k tokens the CTAs per SM no longer depend on M.
+    fc1_cols = int(intermediate_size) * (2 if is_gated else 1)
+
+    def select(required_cta_threads: int | None = None):
+        common = dict(
+            moe_block_size=int(moe_block_size),
+            sms=int(sms),
+            max_shared_mem=int(max_shared_mem),
+            required_cta_threads=required_cta_threads,
+            scale_format="e4m3_k16",
+        )
+        fc1 = kernel._select_tile_config(
+            problem_m=rows,
+            problem_n=fc1_cols,
+            problem_k=int(hidden_size),
+            top_k=int(top_k),
+            **common,
+        )
+        fc2 = kernel._select_tile_config(
+            problem_m=rows * int(top_k),
+            problem_n=int(hidden_size),
+            problem_k=int(intermediate_size),
+            top_k=1,
+            **common,
+        )
+        return fc1, fc2
+
+    fc1, fc2 = select()
+    if fc1[2] != fc2[2]:
+        fc1, fc2 = select(min(fc1[2], fc2[2]))
+    return min(int(fc1[3]), int(fc2[3])) * int(fc1[2]) // 32
+
+
+def _flashinfer_w4a16_route_block_cap(
+    kernel,
+    host,
+    *,
+    hidden_size: int,
+    intermediate_size: int,
+    is_gated: bool,
+    top_k: int,
+    sms: int,
+    max_shared_mem: int,
+) -> int | None:
+    """48 when 48-row route blocks keep more warps resident per SM than the
+    64-row blocks flashinfer picks for prefill-size batches; else None."""
+    allowed = tuple(getattr(host, "_W4A16_ALLOWED_ROUTED_SIZES", ()))
+    if (
+        _W4A16_ROUTE_BLOCK_CAPPED not in allowed
+        or max(allowed, default=0) != _W4A16_ROUTE_BLOCK_FULL
+    ):
+        return None
+    try:
+        warps = {
+            block: _flashinfer_w4a16_resident_warps(
+                kernel,
+                moe_block_size=block,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                is_gated=is_gated,
+                top_k=top_k,
+                sms=sms,
+                max_shared_mem=max_shared_mem,
+            )
+            for block in (_W4A16_ROUTE_BLOCK_CAPPED, _W4A16_ROUTE_BLOCK_FULL)
+        }
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # The private selector changed, or no tile fits: keep flashinfer's choice.
+        return None
+    if warps[_W4A16_ROUTE_BLOCK_CAPPED] > warps[_W4A16_ROUTE_BLOCK_FULL]:
+        return _W4A16_ROUTE_BLOCK_CAPPED
+    return None
+
+
+def _install_flashinfer_w4a16_route_block_selector(host) -> bool:
+    """Route flashinfer's W4A16 route-block selection through the per-shape
+    caps. Idempotent. Returns False when the selector is not the one this
+    shim wraps."""
+    upstream = getattr(host, "select_route_block_size_m", None)
+    if upstream is None:
+        return False
+    if getattr(upstream, "_trtllm_route_block_cap_shim", False):
+        return True
+    if tuple(inspect.signature(upstream).parameters) != ("m", "topk", "num_experts"):
+        return False
+
+    def select_route_block_size_m(m: int, topk: int, num_experts: int) -> int:
+        block = upstream(m, topk, num_experts)
+        cap = _FLASHINFER_W4A16_ROUTE_BLOCK_CAPS.get((int(num_experts), int(topk)))
+        return block if cap is None else min(int(block), cap)
+
+    select_route_block_size_m._trtllm_route_block_cap_shim = True
+    select_route_block_size_m._trtllm_upstream = upstream
+    # The host, kernel and dispatch modules each bind the selector by name at
+    # import; rebind every copy so the launch, its buffer plan and its
+    # workspace agree on the route block.
+    for name, mod in list(sys.modules.items()):
+        if (
+            name.startswith("flashinfer")
+            and getattr(mod, "select_route_block_size_m", None) is upstream
+        ):
+            mod.select_route_block_size_m = select_route_block_size_m
+    return True
+
+
+def _cap_flashinfer_w4a16_route_block(
+    *,
+    num_experts: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation: str,
+    device: torch.device,
+) -> int | None:
+    """Cap the W4A16 route block of one MoE shape where that raises the warps
+    resident per SM (see above), installing the selector shim on first use.
+    Returns the cap in force for ``(num_experts, top_k)``."""
+    if os.environ.get("TRTLLM_B12X_W4A16_ROUTE_BLOCK_CAP", "1") == "0":
+        return None
+    if torch.device(device).type != "cuda":
+        return None
+    try:
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_w4a16_host as host
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_w4a16_kernel as kernel
+    except ImportError:
+        return None
+    props = torch.cuda.get_device_properties(device)
+    try:
+        is_gated = bool(host.validate_activation(activation))
+    except (AttributeError, ValueError):
+        return None
+    cap = _flashinfer_w4a16_route_block_cap(
+        kernel,
+        host,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        is_gated=is_gated,
+        top_k=top_k,
+        sms=int(props.multi_processor_count),
+        max_shared_mem=int(getattr(props, "shared_memory_per_block_optin", 0)),
+    )
+    key = (int(num_experts), int(top_k))
+    if _FLASHINFER_W4A16_ROUTE_BLOCK_CAPS.get(key, cap) != cap:
+        # MoE shapes that share (num_experts, top_k) disagree: the selector
+        # cannot tell them apart, so keep flashinfer's choice for all of them.
+        cap = None
+    if cap is not None and not _install_flashinfer_w4a16_route_block_selector(host):
+        cap = None
+    _FLASHINFER_W4A16_ROUTE_BLOCK_CAPS[key] = cap
+    if cap is not None:
+        logger.info_once(
+            f"flashinfer W4A16 fused MoE: capping the route block at {cap} rows for "
+            f"{num_experts} experts / top-{top_k} (hidden {hidden_size}, intermediate "
+            f"{intermediate_size}) so two CTAs fit per SM on prefill-size batches.",
+            key="flashinfer_w4a16_route_block_cap",
+        )
+    return cap
 
 
 class CuteDslB12xFusedMoEBase:

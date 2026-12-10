@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x as b12x_module
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassNvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
     CuteDslB12xFusedMoE,
@@ -824,3 +825,104 @@ def test_w4a16_forced_ultra_wide_fc2_tile_reaches_kernel_build(
             force_tile_config=(128, 128, 32, 512),
         )
     assert (built["fc2_tile_n"], built["fc2_tile_k"]) == (512, 32)
+
+
+# ---------------------------------------------------------------------------
+# flashinfer W4A16 route-block cap (two CTAs per SM on prefill-size batches)
+# ---------------------------------------------------------------------------
+
+# Nemotron-3.5-Lightning-30B-A3B experts: relu2, hidden 2688, intermediate
+# 1856 padded to 1920, 128 experts, top-6.
+_NEMOTRON_LIGHTNING_MOE = dict(hidden_size=2688, intermediate_size=1920, is_gated=False, top_k=6)
+
+
+def _flashinfer_w4a16_host_and_kernel():
+    host = pytest.importorskip("flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_w4a16_host")
+    kernel = pytest.importorskip("flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_w4a16_kernel")
+    return host, kernel
+
+
+def _reset_route_block_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start from flashinfer's own selector in every module that binds it, and
+    from an empty cap table, whatever ran earlier in this process."""
+    for name, mod in list(sys.modules.items()):
+        fn = (
+            getattr(mod, "select_route_block_size_m", None)
+            if name.startswith("flashinfer")
+            else None
+        )
+        if fn is not None:
+            monkeypatch.setattr(
+                mod, "select_route_block_size_m", getattr(fn, "_trtllm_upstream", fn)
+            )
+    monkeypatch.setattr(b12x_module, "_FLASHINFER_W4A16_ROUTE_BLOCK_CAPS", {})
+
+
+def test_w4a16_route_block_cap_where_48_rows_fit_two_ctas_per_sm():
+    host, kernel = _flashinfer_w4a16_host_and_kernel()
+    sm = dict(sms=_RTX_PRO_6000_SMS, max_shared_mem=_RTX_PRO_6000_OPTIN_SMEM)
+    # 64 rows: one 4-warp CTA per SM; 48 rows: two.
+    assert (
+        b12x_module._flashinfer_w4a16_resident_warps(
+            kernel, moe_block_size=64, **_NEMOTRON_LIGHTNING_MOE, **sm
+        )
+        == 4
+    )
+    assert (
+        b12x_module._flashinfer_w4a16_resident_warps(
+            kernel, moe_block_size=48, **_NEMOTRON_LIGHTNING_MOE, **sm
+        )
+        == 8
+    )
+    assert (
+        b12x_module._flashinfer_w4a16_route_block_cap(kernel, host, **_NEMOTRON_LIGHTNING_MOE, **sm)
+        == 48
+    )
+    # A shape whose 64-row tile is 256 threads wide already keeps 8 warps per
+    # SM; 48 rows would only shrink the tile.
+    assert (
+        b12x_module._flashinfer_w4a16_route_block_cap(
+            kernel, host, hidden_size=2048, intermediate_size=512, is_gated=True, top_k=8, **sm
+        )
+        is None
+    )
+
+
+def test_w4a16_route_block_selector_caps_only_registered_shapes(monkeypatch):
+    host, kernel = _flashinfer_w4a16_host_and_kernel()
+    _reset_route_block_selector(monkeypatch)
+    upstream = host.select_route_block_size_m
+    assert upstream(8192, 6, 128) == 64
+    b12x_module._FLASHINFER_W4A16_ROUTE_BLOCK_CAPS[(128, 6)] = 48
+
+    assert b12x_module._install_flashinfer_w4a16_route_block_selector(host) is True
+    installed = host.select_route_block_size_m
+    assert b12x_module._install_flashinfer_w4a16_route_block_selector(host) is True
+
+    assert host.select_route_block_size_m is installed
+    assert installed._trtllm_upstream is upstream
+    # The kernel module's own binding (used by run_w4a16_moe) follows.
+    assert kernel.select_route_block_size_m is installed
+    assert installed(8192, 6, 128) == 48
+    assert installed(2048, 6, 128) == 48
+    # Decode-size batches keep flashinfer's smaller blocks.
+    for m in (1, 48, 256):
+        assert installed(m, 6, 128) == upstream(m, 6, 128) < 48
+    # Unregistered shapes keep flashinfer's choice.
+    assert installed(8192, 8, 256) == upstream(8192, 8, 256) == 64
+
+
+def test_w4a16_route_block_cap_stands_aside_off_gpu_or_when_disabled(monkeypatch):
+    _reset_route_block_selector(monkeypatch)
+    kwargs = dict(
+        num_experts=128, top_k=6, hidden_size=2688, intermediate_size=1920, activation="relu2"
+    )
+    assert (
+        b12x_module._cap_flashinfer_w4a16_route_block(device=torch.device("cpu"), **kwargs) is None
+    )
+    monkeypatch.setenv("TRTLLM_B12X_W4A16_ROUTE_BLOCK_CAP", "0")
+    assert (
+        b12x_module._cap_flashinfer_w4a16_route_block(device=torch.device("cuda", 0), **kwargs)
+        is None
+    )
+    assert b12x_module._FLASHINFER_W4A16_ROUTE_BLOCK_CAPS == {}

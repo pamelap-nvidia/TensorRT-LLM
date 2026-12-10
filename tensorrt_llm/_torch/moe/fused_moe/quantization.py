@@ -4370,7 +4370,8 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
 
         # ``_SHARED_MOE_OUTPUT_BUF`` lives next to the backend so all MoE
         # layers across the model share one wrapper-owned output buffer.
-        from .fused_moe_cute_dsl_b12x import _SHARED_MOE_OUTPUT_BUF
+        from .fused_moe_cute_dsl_b12x import (_SHARED_MOE_OUTPUT_BUF,
+                                              _cap_flashinfer_w4a16_route_block)
 
         quant_config = getattr(module, "quant_config", None)
         is_w4a16_nvfp4 = (quant_config is not None
@@ -4480,6 +4481,18 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             activation=self._ACTIVATION_MAP[module.activation_type],
             quant_mode="w4a16" if is_w4a16_nvfp4 else "nvfp4",
         )
+
+        if is_w4a16_nvfp4:
+            # Prefill-size batches: 48-row route blocks where 64-row ones
+            # leave a single CTA per SM (see the helper).
+            _cap_flashinfer_w4a16_route_block(
+                num_experts=module.num_experts,
+                top_k=module.routing_method.experts_per_token,
+                hidden_size=module.hidden_size,
+                intermediate_size=b12x_intermediate_size,
+                activation=self._ACTIVATION_MAP[module.activation_type],
+                device=module.w2_weight.device,
+            )
 
         # Replace the wrapper's per-instance output buffer with a shared one.
         # Layers run sequentially on a single stream, and a multi-chunk forward
