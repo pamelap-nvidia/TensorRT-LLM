@@ -2832,6 +2832,9 @@ class MarlinNVFP4LinearMethod(W4A16NVFP4LinearMethod):
     def transform_weights(self, module: Linear) -> None:
         from tensorrt_llm.quantization.utils import marlin_utils
 
+        # Before the repack below replaces the checkpoint layout.
+        self._cache_dense_weight(module)
+
         weight = module.weight.data
         weight_scale = module.weight_scale.data
         size_n = module.out_features
@@ -2898,9 +2901,62 @@ class MarlinNVFP4LinearMethod(W4A16NVFP4LinearMethod):
         module._marlin_size_k = fp4_utils.pad_up(module.in_features, 64)
         module._marlin_size_n = fp4_utils.pad_up(module.out_features, 128)
 
+    @staticmethod
+    def _cache_dense_weight(module: Linear) -> None:
+        """Keep a dequantized copy of the weight for large-M calls, if the module opts in.
+
+        A module that sets ``w4a16_dense_min_tokens = M`` (M > 0) before its
+        weights are transformed runs calls of at least M tokens (prefill) as a
+        dense GEMM on that copy: at a few thousand tokens cuBLAS BF16 is faster
+        than Marlin W4A16, while small-M calls (decode) keep Marlin's 4-bit
+        weight reads. The copy costs two bytes per weight element.
+        """
+        min_tokens = int(getattr(module, "w4a16_dense_min_tokens", 0) or 0)
+        module._w4a16_dense_min_tokens = 0
+        if min_tokens <= 0:
+            return
+        from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import \
+            dequant_nvfp4_2d_triton
+
+        size_n = module.out_features
+        size_k = module.in_features
+        group_size = module.scaling_vector_size
+        pad_rows = fp4_utils.pad_up(size_n, 128)
+        pad_cols = fp4_utils.pad_up(size_k // group_size, 4)
+        scale_linear = torch.ops.trtllm.block_scale_interleave_reverse(
+            module.weight_scale.data.view(fp4_utils.float4_sf_dtype).reshape(
+                pad_rows, pad_cols))
+        # Same fallback as the Marlin global scale below.
+        weight_scale_2 = module.weight_scale_2.data.float().reshape(-1)
+        if (weight_scale_2.numel() != 1
+                or not torch.isfinite(weight_scale_2).all()
+                or weight_scale_2.item() == 0):
+            weight_scale_2 = torch.ones(1,
+                                        dtype=torch.float32,
+                                        device=module.weight.device)
+        dense = dequant_nvfp4_2d_triton(
+            module.weight.data.view(torch.uint8),
+            scale_linear,
+            weight_scale_2,
+            target_dtype=module.dtype,
+            sf_vec_size=group_size,
+        )
+        if "_w4a16_dense_weight" in module._buffers:
+            module._buffers["_w4a16_dense_weight"] = dense
+        else:
+            module.register_buffer("_w4a16_dense_weight",
+                                   dense,
+                                   persistent=False)
+        module._w4a16_dense_min_tokens = min_tokens
+
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]):
         input, original_shape = self._prepare_input(module, input)
+        dense_min_tokens = getattr(module, "_w4a16_dense_min_tokens", 0)
+        if dense_min_tokens and input.shape[0] >= dense_min_tokens:
+            output = F.linear(input.to(module.dtype),
+                              module._w4a16_dense_weight)
+            return self._restore_output(output, original_shape, bias)
         size_k = module.in_features
         size_n = module.out_features
         size_k_pad = getattr(module, "_marlin_size_k", size_k)

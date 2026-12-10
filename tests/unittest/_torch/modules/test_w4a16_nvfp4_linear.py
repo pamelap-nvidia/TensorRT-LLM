@@ -479,6 +479,71 @@ def test_w4a16_nvfp4_linear_dequantizes_declared_block_width(group_size: int) ->
     torch.testing.assert_close(output.float(), expected, rtol=2e-2, atol=1e-1)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Marlin and the Triton dequant need a GPU"
+)
+@pytest.mark.parametrize("bias", [False, True])
+def test_w4a16_nvfp4_marlin_dense_copy_serves_large_calls(bias: bool) -> None:
+    """A module that opts in keeps a dequantized BF16 weight and runs calls of at least
+    w4a16_dense_min_tokens tokens on it; smaller calls stay on Marlin. Both match the
+    reference dequantized GEMM."""
+    torch.manual_seed(0)
+    in_features, out_features, group_size, min_tokens = 256, 384, 16, 64
+    with torch.device("cuda"):
+        linear = Linear(
+            in_features,
+            out_features,
+            bias=bias,
+            dtype=torch.bfloat16,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4, group_size=group_size),
+            reduce_output=False,
+        )
+    if not isinstance(linear.quant_method, MarlinNVFP4LinearMethod):
+        pytest.skip("the W4A16 NVFP4 linear does not run on Marlin on this GPU")
+    linear.w4a16_dense_min_tokens = min_tokens
+    packed, block_scale, global_scale = _random_nvfp4_checkpoint(
+        out_features, in_features, group_size, "cuda"
+    )
+    weights = {"weight": packed, "weight_scale": block_scale, "weight_scale_2": global_scale}
+    bias_value = None
+    if bias:
+        bias_value = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
+        weights["bias"] = bias_value
+    linear.load_weights([weights])
+    linear.post_load_weights()
+
+    dense = linear._buffers["_w4a16_dense_weight"]
+    assert "_w4a16_dense_weight" not in linear.state_dict()
+    expected_weight = _reference_dequant(packed, block_scale, global_scale, group_size)
+    torch.testing.assert_close(dense.float(), expected_weight.to(torch.bfloat16).float())
+
+    x = torch.randn(2 * min_tokens, in_features, dtype=torch.bfloat16, device="cuda")
+    expected = x.float() @ expected_weight.to(torch.bfloat16).float().T
+    if bias_value is not None:
+        expected = expected + bias_value.float()
+    calls = []
+    marlin_gemm = torch.ops.trtllm.marlin_nvfp4_gemm
+
+    def counting_marlin(*args, **kwargs):
+        calls.append(args[0].shape[0])
+        return marlin_gemm(*args, **kwargs)
+
+    with patch("torch.ops.trtllm.marlin_nvfp4_gemm", side_effect=counting_marlin):
+        large = linear(x)
+        small = linear(x[: min_tokens - 1])
+    assert calls == [min_tokens - 1]
+    torch.testing.assert_close(large.float(), expected, rtol=2e-2, atol=1e-1)
+    torch.testing.assert_close(small.float(), expected[: min_tokens - 1], rtol=2e-2, atol=1e-1)
+    torch.testing.assert_close(large[: min_tokens - 1].float(), small.float(), rtol=2e-2, atol=1e-1)
+
+
+def test_w4a16_nvfp4_marlin_keeps_no_dense_copy_without_opt_in():
+    module = SimpleNamespace()
+    MarlinNVFP4LinearMethod._cache_dense_weight(module)
+    assert module._w4a16_dense_min_tokens == 0
+    assert not hasattr(module, "_w4a16_dense_weight")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="NVFP4 scale loading needs a GPU")
 def test_w4a16_nvfp4_linear_row_tp_shards_scales_by_declared_block_width() -> None:
     """ROW TP slices the scale tensor in units of the declared block width; a

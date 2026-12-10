@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -168,6 +169,19 @@ class TransformerLayer(Attention):
                                **kwargs)
 
 
+# Token count from which the shared expert's Marlin W4A16 linears switch to a
+# dense BF16 GEMM (see MarlinNVFP4LinearMethod._cache_dense_weight); 0 disables.
+SHARED_EXPERT_DENSE_MIN_TOKENS_ENV = "TRTLLM_SHARED_EXPERT_DENSE_MIN_TOKENS"
+_SHARED_EXPERT_DENSE_MIN_TOKENS_DEFAULT = 512
+
+
+def _shared_expert_dense_min_tokens() -> int:
+    value = os.environ.get(SHARED_EXPERT_DENSE_MIN_TOKENS_ENV)
+    if value is None or value == "":
+        return _SHARED_EXPERT_DENSE_MIN_TOKENS_DEFAULT
+    return max(int(value), 0)
+
+
 class NemotronHMOE(nn.Module):
 
     def __init__(
@@ -245,6 +259,13 @@ class NemotronHMOE(nn.Module):
                 lora_down_module_type=LoraModuleType.SHARED_EXPERT_4H_TO_H,
                 use_custom_cublas_mm=use_custom_cublas_mm,
             )
+            # Where the shared expert's W4A16 NVFP4 linears run on Marlin
+            # (SM120), prefill-sized calls use a dense BF16 GEMM on a
+            # dequantized weight copy instead; decode keeps Marlin.
+            dense_min_tokens = _shared_expert_dense_min_tokens()
+            for proj in (self.shared_experts.up_proj,
+                         self.shared_experts.down_proj):
+                proj.w4a16_dense_min_tokens = dense_min_tokens
         # Setup MoE gate.
         self.gate = DeepseekV3Gate(
             self.hidden_size,
