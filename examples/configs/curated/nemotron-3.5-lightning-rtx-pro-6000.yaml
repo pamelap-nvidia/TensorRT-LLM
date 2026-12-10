@@ -1,6 +1,11 @@
 # One RTX PRO 6000 Blackwell Server Edition, agentic serving with long shared prefixes
 # (32k-token cached prefix, 2k new input and 256 output tokens per request); sized for up to
 # 256 concurrent requests.
+# sm120_shared_prefix reads a prompt prefix that decode requests share once per step instead of
+# once per request. Decode steps whose requests share no prefix run its per-request kernel over
+# the whole KV, which can be slower than the default decode kernel.
+env_overrides:
+  TLLM_FMHA_LIBS: "+sm120_shared_prefix"
 max_batch_size: 256
 max_seq_len: 40960
 enable_chunked_prefill: true

@@ -43,6 +43,7 @@ from .registry import (
 )
 from .sampling_shared_prefix import SamplingSharedPrefixFmha  # noqa: F401
 from .sm120_fp8_prefill import Sm120Fp8PrefillFmha
+from .sm120_shared_prefix import Sm120SharedPrefixFmha  # noqa: F401
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha

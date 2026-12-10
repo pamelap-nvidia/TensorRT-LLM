@@ -2676,7 +2676,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         ``prepare()``), no FP4-MLA state, no helix / cross attention / locality
         domains / flash-MLA / MLA cached-kv prefill handling, no mixed-precision
         KV staging or cold-page window (prepare() redirects its block offsets),
-        no FMHA step planner, and a KV cache manager with a known block size.
+        no FMHA step planner that needs a full prepare()
+        (``Fmha.supports_steady_gen_step``), and a KV cache manager with a
+        known block size.
         """
         return (type(self) is TrtllmAttentionMetadata
                 and self.fp4_mla_state is None
@@ -2690,7 +2692,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 and self.mixed_precision_high_block_table is None
                 and self.kv_cache_params is not None
                 and self.kv_cache_params.use_cache
-                and not step_planning_fmha_lib_classes())
+                and all(fmha_cls.supports_steady_gen_step
+                        for fmha_cls in step_planning_fmha_lib_classes()))
 
     def prepare_steady_gen_step(self, num_real: int, *,
                                 refresh_block_offsets: bool) -> None:
@@ -2707,7 +2710,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         real request start a new block (``refresh_block_offsets``); otherwise
         the previously staged prefix still covers every block the kernels
         read. The Mamba metadata, if any, skips its state-index staging the
-        same way.
+        same way. FMHA libraries that plan steps plan this one at the end, as
+        prepare() does.
         """
         if self.mamba_metadata:
             self.mamba_metadata.prepare_steady_gen_step(self)
@@ -2751,6 +2755,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                     self.num_contexts,
                     num_seqs,
                     max_blocks=max_blocks)
+
+        # Only planners with Fmha.supports_steady_gen_step get here (support_steady_gen_step).
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(self)
 
     def prepare_encoder_only(self) -> None:
         """Fast path for encoder-only forward (eager + CUDA graph capture)."""

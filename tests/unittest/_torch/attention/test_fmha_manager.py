@@ -376,15 +376,17 @@ def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:
     assert _select_mixed(manager, attn, num_contexts=2, num_generations=0) is fallback_fmha
 
 
-def test_only_flash_attn4_opts_in_to_whole_batch_pairing() -> None:
-    """Pairing is opt-in: with FA4 disabled no enabled library changes its mixed-batch selection."""
-    from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
+def test_only_opt_in_libraries_pair_with_whole_batch_context() -> None:
+    """Pairing is opt-in: no library of the default order changes its mixed-batch selection."""
+    from tensorrt_llm._torch.attention.backends.fmha.registry import DEFAULT_FMHA_LIBS, FMHA_LIBS
 
-    assert {
+    pairing = {
         name
         for name, cls in FMHA_LIBS.items()
         if getattr(cls, "pairs_with_whole_batch_context", False)
-    } == {"flash_attn4_generation"}
+    }
+    assert pairing == {"flash_attn4_generation", "sm120_shared_prefix"}
+    assert not pairing & set(DEFAULT_FMHA_LIBS)
 
 
 def test_fmha_cache_separates_non_uniform_generation_rows() -> None:

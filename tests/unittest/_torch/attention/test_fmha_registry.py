@@ -330,6 +330,45 @@ def test_prepare_refreshes_the_plan_for_an_explicit_fmha_class(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_steady_gen_step_plans_the_libraries_that_support_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step planner with ``supports_steady_gen_step`` keeps the steady generation step, which
+    plans the advanced step as ``prepare()`` does."""
+
+    class _SteadyPlanner(FakeFmha):
+        supports_steady_gen_step = True
+
+        def __init__(self, attn: TrtllmAttention) -> None:
+            super().__init__(attn, "steady", [])
+
+        @classmethod
+        def plan_step(cls, metadata: TrtllmAttentionMetadata) -> None:
+            metadata.fmha_plan_caches["steady"] = int(metadata.kv_lens_runtime[0].item())
+
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused")
+    with native_batch(torch.float16, num_contexts=0, num_generations=1) as (layer, metadata, _):
+        create_attention(
+            "TRTLLM",
+            layer_idx=0,
+            num_heads=layer.num_heads,
+            num_kv_heads=layer.num_kv_heads,
+            head_dim=layer.head_dim,
+            fmha_libs=[_SteadyPlanner],
+            use_fmha_libs_env=False,
+        )
+        assert registry.step_planning_fmha_lib_classes() == (_SteadyPlanner,)
+        assert metadata.support_steady_gen_step()
+
+        metadata.prepare()
+        assert metadata.fmha_plan_caches["steady"] == 9
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[9])
+        metadata.prepare_steady_gen_step(1, refresh_block_offsets=False)
+        assert metadata.fmha_plan_caches["steady"] == 10
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("deferred_init", [False, True])
 def test_create_attention_keeps_explicit_fmha_configuration(
     monkeypatch: pytest.MonkeyPatch, deferred_init: bool

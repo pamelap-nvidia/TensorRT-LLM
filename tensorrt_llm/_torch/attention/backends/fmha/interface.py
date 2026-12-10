@@ -67,6 +67,11 @@ class Fmha(ABC):
     supports_variable_window: ClassVar[bool] = False
     # Adds the per-sequence V mean of SageAttention V smoothing (``sage_attn_smooth_v``) back to the output.
     supports_sage_smooth_v: ClassVar[bool] = False
+    # ``plan_step`` may also run from ``TrtllmAttentionMetadata.prepare_steady_gen_step``, which advances an
+    # unchanged generation-only batch by one token in place of a full ``prepare()``: the plan reads only the KV
+    # lengths, the request ids and the KV cache manager's host block table, which that step keeps current.
+    # A step planner without it turns the steady step off.
+    supports_steady_gen_step: ClassVar[bool] = False
     # Field of the iteration-stats record that carries ``step_stats`` (None: the library keeps no
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
@@ -122,8 +127,9 @@ class Fmha(ABC):
 
         It runs ahead of every forward of the step, so under CUDA graphs it precedes both capture
         and replay; device tables it refreshes must keep fixed addresses. A library that plans
-        steps disables ``prepare_steady_decode_step``, and the plan state ``is_supported`` reads
-        must be part of ``selection_cache_key``.
+        steps disables ``prepare_steady_decode_step``, and ``prepare_steady_gen_step`` unless it sets
+        ``supports_steady_gen_step``; the plan state ``is_supported`` reads must be part of
+        ``selection_cache_key``.
         """
 
     @classmethod
