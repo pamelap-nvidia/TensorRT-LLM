@@ -386,6 +386,52 @@ def test_deepseek_v4_base_checkpoint_detection(
     assert ModelConfig._is_deepseek_v4_base_checkpoint(str(tmp_path)) is expected_is_base
 
 
+@pytest.mark.parametrize(
+    "sm_version, backend", [(120, "CUTEDSL"), (121, "CUTEDSL"), (90, "MARLIN"), (100, "CUTLASS")]
+)
+def test_auto_reads_the_expert_format_of_a_mixed_precision_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, sm_version: int, backend: str
+) -> None:
+    """A MIXED_PRECISION checkpoint names its experts' format per layer only
+    (Nemotron-3.5-Lightning NVFP4: FP8 Mamba projections, W4A16 NVFP4 experts).
+    AUTO must read it there, or SM120 falls through to the CUTLASS leaf that
+    dequantizes the active experts to BF16 on every forward."""
+    import tensorrt_llm._torch.model_config as model_config_module
+
+    monkeypatch.setattr(model_config_module, "get_sm_version", lambda: sm_version)
+    quant_config = QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION)
+    quant_config_dict = {
+        "model.layers.0.mixer.in_proj": QuantConfig(quant_algo=QuantAlgo.FP8),
+        "model.layers.1.mixer.experts.0.up_proj": QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4),
+        "model.layers.1.mixer.experts.0.down_proj": QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4),
+        "model.layers.1.mixer.shared_experts.up_proj": QuantConfig(
+            quant_algo=QuantAlgo.W4A16_NVFP4
+        ),
+    }
+    assert (
+        ModelConfig.resolve_moe_backend(
+            "AUTO", "NemotronHForCausalLM", quant_config, quant_config_dict
+        )
+        == backend
+    )
+    selection = MoESelection.of("AUTO", None)
+    assert (
+        selection.resolve_backend("NemotronHForCausalLM", quant_config, quant_config_dict)
+        == backend
+    )
+    # The global marker alone names no expert format.
+    assert (
+        ModelConfig.resolve_moe_backend("AUTO", "NemotronHForCausalLM", quant_config) == "CUTLASS"
+    )
+    # An explicit backend is never second-guessed.
+    assert (
+        ModelConfig.resolve_moe_backend(
+            "CUTLASS", "NemotronHForCausalLM", quant_config, quant_config_dict
+        )
+        == "CUTLASS"
+    )
+
+
 def test_nvfp4_plus_override_selects_only_the_cutedsl_moe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under the override AUTO resolves to CUTEDSL, while another explicit backend
     and a checkpoint that names NVFP4_PLUS are rejected as the config loads.

@@ -420,9 +420,11 @@ class MoESelection:
                                                   quant_config,
                                                   quant_config_dict,
                                                   architecture=architecture)
-        return ModelConfig.resolve_moe_backend(self.backend,
-                                               architecture,
-                                               quant_config=quant_config)
+        return ModelConfig.resolve_moe_backend(
+            self.backend,
+            architecture,
+            quant_config=quant_config,
+            quant_config_dict=quant_config_dict)
 
 
 @dataclass(kw_only=True)
@@ -828,9 +830,11 @@ class ModelConfig(Generic[TConfig]):
         # once ModelType is used in pytorch flow.
 
     @staticmethod
-    def resolve_moe_backend(moe_backend: str,
-                            architecture: str,
-                            quant_config: Optional[QuantConfig] = None) -> str:
+    def resolve_moe_backend(
+            moe_backend: str,
+            architecture: str,
+            quant_config: Optional[QuantConfig] = None,
+            quant_config_dict: Optional[Dict[str, QuantConfig]] = None) -> str:
         """Resolve AUTO moe_backend to a specific backend based on model architecture.
 
         **Not the implementation-selection entry point.** That is
@@ -863,6 +867,9 @@ class ModelConfig(Generic[TConfig]):
             architecture: The model architecture name (e.g., "GptOssForCausalLM")
             quant_config: Optional quantization config for resolving quantized
                 MoE checkpoints.
+            quant_config_dict: Optional per-layer quantization of a
+                MIXED_PRECISION checkpoint, whose global ``quant_algo`` does
+                not name the experts' format.
 
         Returns:
             Resolved backend name (never "AUTO")
@@ -889,6 +896,14 @@ class ModelConfig(Generic[TConfig]):
 
         is_w4a16_nvfp4 = (quant_config is not None and quant_config.quant_algo
                           in (QuantAlgo.W4A16_NVFP4, "W4A16_NVFP4"))
+        if not is_w4a16_nvfp4 and quant_config_dict:
+            # A MIXED_PRECISION checkpoint (e.g. Nemotron-3.5-Lightning NVFP4:
+            # FP8 Mamba projections, W4A16 NVFP4 experts) names the experts'
+            # format only per layer. Without this it falls through to CUTLASS,
+            # which dequantizes the active experts to BF16 on every forward.
+            is_w4a16_nvfp4 = ModelConfig._declared_moe_quants(
+                quant_config, quant_config_dict,
+                architecture=architecture) == {"w4a16_nvfp4"}
         if is_w4a16_nvfp4:
             sm_version = get_sm_version()
             # FlashinferCutedslW4a16Nvfp4Impl on SM120/121 (reached through the
@@ -2482,7 +2497,8 @@ class ModelConfig(Generic[TConfig]):
 
         if moe_tactic is None:
             moe_backend = moe_selection.resolve_backend(architecture,
-                                                        quant_config)
+                                                        quant_config,
+                                                        layer_quant_config)
             moe_request = MoESelection(backend=moe_backend).request()
         else:
             # A tactic is the whole request; its literal is settled below,
