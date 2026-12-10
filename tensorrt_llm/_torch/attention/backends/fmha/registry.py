@@ -36,6 +36,8 @@ DEFAULT_FMHA_LIBS = (
     "fp4_mla",
     "triton_custom_mask",
     "prims_ts",
+    # SM120 FP8-KV context attention ahead of the native op's fmha_v2.
+    "sm120_fp8_prefill",
     "cute_dsl_mla",
     "msa_decode",
     "msa_prefill",

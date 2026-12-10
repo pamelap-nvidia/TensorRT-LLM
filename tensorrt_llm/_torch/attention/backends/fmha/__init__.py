@@ -42,6 +42,7 @@ from .registry import (
     get_enabled_fmha_lib_classes,
 )
 from .sampling_shared_prefix import SamplingSharedPrefixFmha  # noqa: F401
+from .sm120_fp8_prefill import Sm120Fp8PrefillFmha
 from .triton_custom_mask import TritonCustomMaskFmha
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
@@ -71,6 +72,7 @@ __all__ = [
     "PhasedFmha",
     "PrimsTSFmha",
     "PrimsTSSparseMlaFmha",
+    "Sm120Fp8PrefillFmha",
     "TritonCustomMaskFmha",
     "TrtllmGenFmha",
     "UnfusedFmha",
