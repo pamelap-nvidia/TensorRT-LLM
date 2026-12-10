@@ -55,11 +55,13 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
 | `MiniMaxAI/MiniMax-H3`\* | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
 | `zai-org/GLM-Image` | Text-to-Image |
+| `runwayml/praxis-1-droid` | Robot Action Policy (single-arm DROID) |
+| `runwayml/praxis-1-yam` | Robot Action Policy (bimanual YAM) |
 
 \* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
 
 
-Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
+Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata; Praxis-1 checkpoints are detected via the `type` or `model_type` field of their root `config.json`. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
 
 ### Feature Matrix
 
@@ -83,6 +85,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Cosmos3** | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
+| **Praxis-1** | No | No | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
 \* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with `parallel_config.tp_layout: token_sharded`; see [Multi-GPU Parallelism](#multi-gpu-parallelism).
 
@@ -252,6 +255,42 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
   and requests are not dynamically batched.
 - Under Ulysses, `ulysses_size` must divide the output and total reference token counts (one
   token per 16x16 pixels, after reference resizing).
+
+## Praxis-1 Notes
+
+Runway Praxis-1 is a 27.2B-parameter sparse mixture-of-experts video-action policy for robots. From
+camera frames, robot state and a language instruction, one call denoises future video jointly with a
+chunk of actions and returns the chunk as robot commands. The DROID checkpoints drive one arm and the
+YAM checkpoints two; the checkpoint sets the cameras and the layouts of the state and action rows.
+
+- `trtllm-serve` serves Praxis-1 as action sessions on `/v1/actions/*` (see
+  [Action Policies](#action-policies)), and an offline call passes the same observation in
+  `extra_params`. A session is one episode, whose context the pipeline keeps: it starts with the
+  session's seed, its steps (offline: calls that name it in `session_id`) continue it, and deleting
+  it frees the context. A call without a session is the first call of an episode of its own. The
+  first step of an episode returns a shorter chunk.
+- The checkpoints have no `model_index.json`, so `trtllm-serve` needs `--visual_gen_args` or
+  `--enable_visual_gen`.
+- `pipeline_config` keys: `text_encoder_path` and `vae_path` locate the Qwen3.5-2B text encoder and
+  the Wan2.2 VAE, which are separate repositories (a local directory, or a Hugging Face ID that is
+  downloaded at load time). `max_sessions` (32 by default) sets how many sessions the pipeline keeps
+  open; `trtllm-serve` answers 429 beyond it. `VisualGen.pipeline_config(model)` returns the
+  defaults.
+- The pipeline declares its request parameters in `extra_param_specs`, and its cameras and the
+  layouts of its state and action rows in `action_policy_spec`. Read them from
+  `VisualGen.extra_param_specs` and `VisualGen.action_policy_spec`, or from
+  `GET /v1/actions/metadata`. `VisualGen.default_params` holds the sampler defaults of the checkpoint.
+- Praxis-1 runs in BF16 on one GPU with SM100 or SM120. Loading refuses quantization, any
+  parallel layout, CPU offloading, CUDA graphs, step caching, runtime LoRA, request batching and an
+  `attention_config` other than the default: the attention and MoE layers choose their kernels for
+  the GPU. The DiT runs without `torch.compile`; the warmup tunes the MoE kernels when
+  `torch_compile_config.enable_autotune` is set (the default).
+- The Praxis-1 checkpoints are released under the Apache License 2.0. The Qwen3.5-2B text encoder and
+  the Wan2.2 VAE are distributed separately under their own licenses.
+- The [Praxis-1 examples](../../../examples/visual_gen/README.md#praxis-1-robot-action-policy) run
+  a session offline and through `trtllm-serve`. The
+  [Praxis-1 developer guide](../../../tensorrt_llm/_torch/visual_gen/modeling_v2/models/praxis/README.md)
+  covers routing, kernels, the policy layer and tests.
 
 ## Optimizations
 
