@@ -26,6 +26,7 @@ from tensorrt_llm.logger import logger
 
 from ...utils import ActivationType, Fp4QuantizedTensor
 from .activation import MoEActivationSupport
+from .b12x_route_pack import install_flashinfer_w4a16_small_route_pack
 from .cutlass import CutlassFusedMoEBase, TrtllmCutlassNvfp4Impl
 from .cutlass.eligibility import BF16_ONLY, check_dtype, check_oss_cutlass_build
 from .cutlass.lora import moe_lora_active
@@ -767,8 +768,10 @@ class FlashinferCutedslW4a16Nvfp4Impl(CuteDslB12xFusedMoEBase, CutlassFusedMoEBa
     ``NVFP4CuteDslB12xFusedMoEMethod.transform_weights`` to build the b12x
     wrapper.
 
-    The FlashInfer W4A16 tile-selector shim is applied unconditionally here:
-    every instance of this class runs the W4A16 decode kernel.
+    The FlashInfer W4A16 tile-selector shim and the single-launch route pack
+    for decode-size calls (``TRTLLM_B12X_SMALL_ROUTE_PACK=0`` keeps
+    FlashInfer's) are applied unconditionally here: every instance of this
+    class runs the W4A16 decode kernel.
     """
 
     descriptor = _b12x_descriptor(
@@ -780,6 +783,8 @@ class FlashinferCutedslW4a16Nvfp4Impl(CuteDslB12xFusedMoEBase, CutlassFusedMoEBa
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
         _patch_flashinfer_w4a16_ultra_wide_fc2_tile_validation()
+        # Decode-size calls pack their routes in one launch (b12x_route_pack).
+        install_flashinfer_w4a16_small_route_pack()
 
     @nvtx_range("[b12x] quantize_input")
     def quantize_input(
