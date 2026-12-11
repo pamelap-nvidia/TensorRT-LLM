@@ -194,13 +194,23 @@ def get_paged_kv_policy_unsupported_reason(
     *,
     allow_fp8_kv_cache: bool = False,
     allow_linear_mla: bool = False,
+    allow_spec_decoding: bool = False,
 ) -> Optional[str]:
-    """Return why the request's decoding policy is outside the fixed page-table envelope."""
+    """Return why the request's decoding policy is outside the fixed page-table envelope.
+
+    ``allow_spec_decoding`` admits linear (chain) speculative decoding, for a library that serves
+    only context rows: draft tokens change the generation rows alone, and a context row's KV
+    lengths exclude the extra KV tokens one-model drafting reserves.
+    """
     if metadata.beam_width != 1:
         return "beam search is not supported."
     if metadata.is_spec_dec_tree or metadata.is_spec_dec_dynamic_tree:
         return "tree speculative decoding is not supported."
-    if not allow_linear_mla and (metadata.is_spec_decoding_enabled or metadata.use_spec_decoding):
+    if (
+        not allow_linear_mla
+        and not allow_spec_decoding
+        and (metadata.is_spec_decoding_enabled or metadata.use_spec_decoding)
+    ):
         return "speculative decoding is not supported by the initial adapter."
     position_embedding_type = int(attn.position_embedding_type)
     if position_embedding_type in (4, 5, 6, 7, 10):

@@ -15,6 +15,7 @@
 """Sm120Fp8PrefillFmha: FP8 paged context attention through FlashInfer's SM120 TMA prefill kernel."""
 
 import math
+from types import SimpleNamespace
 
 import backend_case
 import pytest
@@ -22,6 +23,9 @@ import torch
 from backend_case import BackendCase, run_case
 
 from tensorrt_llm._torch.attention.backends.fmha import DEFAULT_FMHA_LIBS, sm120_fp8_prefill
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts import (
+    get_paged_kv_policy_unsupported_reason,
+)
 from tensorrt_llm._torch.attention.backends.fmha.sm120_fp8_prefill import (
     Sm120Fp8PrefillFmha,
     sm120_fp8_paged_prefill,
@@ -29,6 +33,7 @@ from tensorrt_llm._torch.attention.backends.fmha.sm120_fp8_prefill import (
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.quantization.mode import QuantMode
 
 HEADS, KV_HEADS, HEAD_DIM = 32, 2, 128
 # FP8 P @ V against the FP32 reference, relative to the output norm (as in test_fmha_paged_context_fp8).
@@ -284,6 +289,65 @@ def test_trtllm_attention_matches_fmha_v2(monkeypatch, seq_lens, num_cached_toke
     err, ref_err = _rel(out, golden), _rel(ref, golden)
     assert err < MAX_REL_ERR_FP8_KV and err < 1.05 * ref_err, (err, ref_err)
     assert _rel(out, ref) < MAX_REL_DIFF_FMHA_V2, _rel(out, ref)
+
+
+def _spec_decoding_metadata(monkeypatch):
+    """Metadata of a runtime with linear (MTP / Eagle) speculative decoding turned on."""
+    init = TrtllmAttentionMetadata.__init__
+
+    def patched(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self.is_spec_decoding_enabled = True
+        self.use_spec_decoding = True
+
+    monkeypatch.setattr(TrtllmAttentionMetadata, "__init__", patched)
+
+
+@requires_sm120_prefill
+@pytest.mark.parametrize("seq_lens,num_cached_tokens,num_contexts", CASES[:1])
+def test_spec_decoding_context_rows_match_golden(
+    monkeypatch, seq_lens, num_cached_tokens, num_contexts
+):
+    """Context rows of a speculative-decoding runtime still run here, with the same result."""
+    _paged_context_metadata(monkeypatch)
+    _spec_decoding_metadata(monkeypatch)
+    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
+    calls = _spy_context_calls(monkeypatch)
+    run_case(_backend_case(seq_lens, num_cached_tokens, num_contexts))
+    assert calls and set(calls) == {num_contexts}
+
+
+def _policy_metadata(**overrides):
+    fields = dict(
+        beam_width=1,
+        is_spec_dec_tree=False,
+        is_spec_dec_dynamic_tree=False,
+        is_spec_decoding_enabled=False,
+        use_spec_decoding=False,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_policy_admits_linear_spec_decoding_only_when_allowed():
+    attn = SimpleNamespace(
+        position_embedding_type=0, quant_mode=int(QuantMode.FP8_KV_CACHE), is_mla_enable=False
+    )
+    linear = _policy_metadata(is_spec_decoding_enabled=True, use_spec_decoding=True)
+    tree = _policy_metadata(
+        is_spec_decoding_enabled=True, use_spec_decoding=True, is_spec_dec_tree=True
+    )
+    dynamic_tree = _policy_metadata(is_spec_decoding_enabled=True, is_spec_dec_dynamic_tree=True)
+
+    def reason(meta, **kw):
+        return get_paged_kv_policy_unsupported_reason(attn, meta, allow_fp8_kv_cache=True, **kw)
+
+    assert reason(_policy_metadata()) is None
+    assert reason(linear) is not None
+    assert reason(linear, allow_spec_decoding=True) is None
+    assert reason(tree, allow_spec_decoding=True) is not None
+    assert reason(dynamic_tree, allow_spec_decoding=True) is not None
+    assert reason(_policy_metadata(beam_width=2), allow_spec_decoding=True) is not None
 
 
 def test_default_order_precedes_the_native_libraries():

@@ -340,7 +340,11 @@ class Sm120Fp8PrefillFmha(PhasedFmha):
             return "the attention mask is not causal."
         if mask_type != AttentionMaskType.causal:
             return f"attention mask type {mask_type} is not supported."
-        policy_reason = get_paged_kv_policy_unsupported_reason(attn, meta, allow_fp8_kv_cache=True)
+        # Only context rows reach this library (see _is_supported), so linear speculative decoding
+        # (MTP, Eagle) leaves its work unchanged.
+        policy_reason = get_paged_kv_policy_unsupported_reason(
+            attn, meta, allow_fp8_kv_cache=True, allow_spec_decoding=True
+        )
         if policy_reason is not None:
             return policy_reason
         if meta.kv_cache_manager.dtype != torch_dtype_to_binding(torch.float8_e4m3fn):
