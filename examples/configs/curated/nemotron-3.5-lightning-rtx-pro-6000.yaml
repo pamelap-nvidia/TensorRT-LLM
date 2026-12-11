@@ -22,8 +22,10 @@ kv_cache_config:
   use_kv_cache_manager_v2: true
   avg_seq_len: 8192
   mamba_ssm_cache_dtype: float16
-  mamba_ssm_stochastic_rounding: true
-  mamba_ssm_philox_rounds: 5
+  # Round to nearest. SM120 has no cvt.rs, so stochastic rounding runs in FlashInfer's software
+  # path, which flushes state values below 2^-14 to zero; long outputs lost 2-4 points of GPQA
+  # and IFBench with it. Round to nearest matched an FP32 state there and costs nothing.
+  mamba_ssm_stochastic_rounding: false
   mamba_state_config:
     periodic_snapshot_interval: 4096
   block_reuse_config:
