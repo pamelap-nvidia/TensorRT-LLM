@@ -733,7 +733,8 @@ def test_checkpoint_loading_preserves_metadata_scales_and_own_head(
         self._load_target_projection(weights)
         for layer_idx, layer in enumerate(self.model.layers):
             for name in ("gate", "up"):
-                getattr(layer.mlp, name + "_proj").load_weights(
+                proj = getattr(layer.mlp, name + "_proj")
+                proj.load_weights(
                     [
                         {
                             "weight_scale_2": weights[
@@ -742,6 +743,8 @@ def test_checkpoint_loading_preserves_metadata_scales_and_own_head(
                         }
                     ]
                 )
+                # As DFlashForCausalLM.load_weights does after its partial backbone load.
+                proj.process_weights_after_loading()
 
     monkeypatch.setattr(lili, "Linear", RecordingLinear)
     monkeypatch.setattr(lili, "GatedMLP", MLP)

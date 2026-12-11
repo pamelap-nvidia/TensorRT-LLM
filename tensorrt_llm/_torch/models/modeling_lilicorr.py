@@ -452,7 +452,7 @@ class LiLiCorrForCausalLM(DFlashForCausalLM):
             weights = self._load_dflash2_weights(weights, load_selector=False)
         super().load_weights(weights, weight_mapper=weight_mapper, **kwargs)
         # The backbone loads partially to leave shared embeddings and the output
-        # head alone. Complete its accumulated quantization scales before use.
+        # head alone; DFlashForCausalLM.load_weights has finalized its Linears.
         for name, module in self.model.named_modules():
             if isinstance(module, Linear):
                 if name.endswith(".self_attn.qkv_proj") and module.has_any_quant:
@@ -461,7 +461,6 @@ class LiLiCorrForCausalLM(DFlashForCausalLM):
                         f"but {name} uses {module.quant_config.quant_algo}. "
                         "Use a checkpoint exported with backbone QKV excluded from quantization."
                     )
-                module.process_weights_after_loading()
 
     def _load_target_projection(self, weights: dict[str, torch.Tensor]) -> None:
         projection = {

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import math
+from copy import copy
 from dataclasses import replace
 from typing import Dict, Optional
 
@@ -13,6 +14,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._errors import ConfigInputError, UnsupportedError
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint, is_lilicorr_checkpoint
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ...functional import AllReduceFusionOp, AllReduceParams, RotaryScalingType
 from ..attention.rotary_embedding import RotaryEmbedding
@@ -22,6 +24,8 @@ try:
 except ImportError:
     _flashinfer_rope = None
 from ..distributed import AllReduce
+from ..modules.gated_mlp import GatedMLP
+from ..modules.linear import Linear
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
     _is_sliding_attention_layer,
@@ -681,6 +685,8 @@ class DFlashForCausalLM(nn.Module):
         # Required by weight mappers
         self.model_config = draft_config_no_spec
         self.config = draft_config_no_spec.pretrained_config
+        if not self._uses_lilicorr:  # LiLiCorr splits with per-projection quant configs of its own
+            self._split_quantized_gate_up()
 
         # Get mask_token_id from dflash_config
         pretrained_config = draft_config.pretrained_config
@@ -1175,6 +1181,74 @@ class DFlashForCausalLM(nn.Module):
         self.draft_model_full.load_weights(
             weights=remapped, weight_mapper=weight_mapper, allow_partial_loading=True
         )
+        self._finalize_backbone_linears()
+
+    #: Quantization methods whose fused gate_up keeps one per-tensor scale for both shards.
+    _PER_TENSOR_SCALED_GATE_UP = (QuantAlgo.FP8, QuantAlgo.NVFP4, QuantAlgo.W4A16_NVFP4)
+
+    def _split_quantized_gate_up(self) -> None:
+        """Rebuild each quantized gated MLP of the backbone with separate gate and up projections.
+
+        A fused FP8 or NVFP4 gate_up keeps one per-tensor scale for both shards, and its finalize
+        asserts that the checkpoint's shards agree. Drafter exports may calibrate them separately
+        (NVIDIA's Nemotron-3.5-Lightning drafters: global scales 5.41e-5 and 5.81e-5 in one layer),
+        which separate projections keep exactly.
+        """
+        for layer_idx, layer in enumerate(getattr(self.model, "layers", ())):
+            mlp = getattr(layer, "mlp", None)
+            if not isinstance(mlp, GatedMLP) or mlp.split_gate_up:
+                continue
+            quant_config = mlp.gate_up_proj.quant_config
+            if (
+                quant_config is None
+                or quant_config.quant_algo not in self._PER_TENSOR_SCALED_GATE_UP
+            ):
+                continue
+            # Allocate only after each projection has its final quantization config.
+            mlp_config = copy(self.model_config)
+            mlp_config.skip_create_weights_in_init = True
+            tp_size = mlp.down_proj.tp_size
+            split = GatedMLP(
+                hidden_size=mlp.hidden_size,
+                intermediate_size=mlp.intermediate_size,
+                bias=mlp.gate_up_proj.has_bias,
+                activation=mlp.activation,
+                dtype=self.config.torch_dtype,
+                config=mlp_config,
+                overridden_tp_size=(
+                    tp_size if tp_size != self.model_config.mapping.tp_size else None
+                ),
+                reduce_output=mlp.down_proj.reduce_output,
+                layer_idx=layer_idx,
+                split_gate_up=True,
+                swiglu_limit=mlp.swiglu_limit,
+                swiglu_alpha=mlp.swiglu_alpha,
+                swiglu_beta=mlp.swiglu_beta,
+            )
+            for name, source in (
+                ("gate_proj", mlp.gate_up_proj),
+                ("up_proj", mlp.gate_up_proj),
+                ("down_proj", mlp.down_proj),
+            ):
+                proj = getattr(split, name)
+                proj.quant_config = source.quant_config
+                proj.create_weights()
+            layer.mlp = split
+
+    def _finalize_backbone_linears(self) -> None:
+        """Finalize each Linear of the partially loaded backbone; subclasses must not repeat it.
+
+        A partial load leaves each Linear's finalize to the caller. A quantized drafter needs it:
+        NVFP4 keeps a fused gate_up's per-shard block scales and each Linear's global scale in
+        staging until then, so an unfinalized NVFP4 MLP computes with zero scales and outputs
+        zeros (NVIDIA's Nemotron-3.5-Lightning DSpark drafter then accepts almost nothing). A
+        second finalize is not a no-op for every method (FP8 would drop a static input scale), so
+        it covers only the backbone, the one part loaded partially: the output head is the
+        target's or the subclass's own, loaded in full.
+        """
+        for module in self.draft_model_full.model.modules():
+            if isinstance(module, Linear):
+                module.process_weights_after_loading()
 
     def _load_target_projection(self, weights: Dict) -> None:
         if "fc.weight" not in weights:
