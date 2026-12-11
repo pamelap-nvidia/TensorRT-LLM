@@ -26,6 +26,7 @@ from torch import nn
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.modules.multi_stream_utils import \
     maybe_execute_in_parallel
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -298,6 +299,24 @@ class Mamba2Mixer(nn.Module):
             self._stochastic_rounding_requested
             and self._mamba_ssm_cache_dtype == torch.float16)
         self._stochastic_rounding_for_flashinfer = self._stochastic_rounding_for_replay and self._use_flashinfer
+        # FlashInfer's software fp32 -> fp16 stochastic rounding, used on every arch without the hardware cvt.rs
+        # instruction (all but sm_100a/sm_103a/sm_107a; checked up to FlashInfer 0.7.3), returns zero for
+        # |x| < 2^-14, the smallest normal fp16. In decode that flushes the small SSM state values every step (about
+        # a quarter of Nemotron-3.5-Lightning's state on SM120), and long outputs degrade: on RTX PRO 6000 it lost
+        # about 3.7 points of IFBench and 2 of GPQA (6 on its longest-reasoning third) against round-to-nearest,
+        # which matched an fp32 state on both and is as fast. Set TRTLLM_MAMBA_SW_STOCHASTIC_ROUNDING=1 to keep
+        # the software path, e.g. with a FlashInfer whose cvt_rs_f16_sw rounds subnormals.
+        if (self._stochastic_rounding_for_flashinfer
+                and get_sm_version() not in (100, 103, 107) and os.environ.get(
+                    "TRTLLM_MAMBA_SW_STOCHASTIC_ROUNDING", "0") != "1"):
+            logger.warning_once(
+                "mamba_ssm_stochastic_rounding: FlashInfer's software "
+                f"stochastic rounding (SM{get_sm_version()} has no cvt.rs) "
+                "flushes fp16 SSM state values below 2^-14 to zero; rounding "
+                "to nearest instead. Set TRTLLM_MAMBA_SW_STOCHASTIC_ROUNDING=1 "
+                "to keep it.",
+                key="stochastic_rounding_sw_flush")
+            self._stochastic_rounding_for_flashinfer = False
 
         self._use_mtp_custom_op = os.environ.get(
             "TRTLLM_MAMBA2_MTP_USE_CUSTOM_OP", "0") == "1"

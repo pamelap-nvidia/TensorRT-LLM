@@ -195,3 +195,40 @@ def test_mamba2_decode_copies_misaligned_views(
     ref_out, ref_ssm_state = _run_decode_with_copies(mixer, monkeypatch)
     assert torch.equal(out, ref_out)
     assert torch.equal(ssm_state, ref_ssm_state)
+
+
+@pytest.mark.parametrize(
+    "sm, opt_in, kept",
+    [(120, None, False), (90, None, False), (120, "1", True), (100, None, True), (103, None, True)],
+)
+def test_mamba2_software_stochastic_rounding_rounds_to_nearest(
+    monkeypatch: pytest.MonkeyPatch, sm: int, opt_in: str | None, kept: bool
+):
+    """FlashInfer's software fp16 stochastic rounding (no cvt.rs) flushes |x| < 2^-14 to zero: round to nearest."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    monkeypatch.setattr(mamba2_mixer_mod, "get_sm_version", lambda: sm)
+    if opt_in is None:
+        monkeypatch.delenv("TRTLLM_MAMBA_SW_STOCHASTIC_ROUNDING", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_MAMBA_SW_STOCHASTIC_ROUNDING", opt_in)
+    quant_config = QuantConfig(mamba_ssm_stochastic_rounding=True)
+    # validate_and_set_mamba_ssm_cache_dtype stores the resolved torch dtype
+    quant_config.mamba_ssm_cache_dtype = torch.float16
+    mixer = Mamba2Mixer(
+        d_model=256,
+        d_state=_D_STATE,
+        d_conv=_D_CONV,
+        nheads=_HEADS,
+        n_groups=_GROUPS,
+        head_dim=_HEAD_DIM,
+        chunk_size=128,
+        layer_idx=0,
+        dtype=torch.bfloat16,
+        config=ModelConfig(quant_config=quant_config),
+    )
+    assert mixer._use_flashinfer
+    # The replay kernel keeps its own Philox gate (_mamba2_replay_gate).
+    assert mixer._stochastic_rounding_for_replay
+    assert mixer._stochastic_rounding_for_flashinfer is kept
