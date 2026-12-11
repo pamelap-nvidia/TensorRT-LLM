@@ -1073,6 +1073,14 @@ class DFlashForCausalLM(nn.Module):
         """
         return attn_output
 
+    def _block_attention_sinks(self, layer_idx: int) -> Optional[torch.Tensor]:
+        """Per-head attention-sink logits of a draft layer, ``[heads on this rank]`` float32, or None.
+
+        None for generic DFlash. Only the VANILLA block decode applies sinks, so a drafter that returns them
+        must refuse the other backends.
+        """
+        return None
+
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
         """Load weights into the DFlash draft model.
 
@@ -1116,6 +1124,10 @@ class DFlashForCausalLM(nn.Module):
         # 'model.' and then silently drop them under allow_partial_loading.
         if self._is_dflash2:
             weights = self._load_dflash2_weights(weights)
+
+        # NVFP4 drafter exports (NVIDIA's Nemotron-3.5-Lightning drafters) quantize fc as well, but the wrapper
+        # builds fc as a plain nn.Linear in the checkpoint dtype, which would take the packed bytes as weights.
+        weights = take_nvfp4_dequantized(weights, ("fc",), self.model_config.torch_dtype)
 
         # Remap: add 'model.' prefix where needed, and extract DFlash-specific weights
         remapped = {}
@@ -2118,8 +2130,12 @@ class DFlashForCausalLM(nn.Module):
                 # instead of gqa_group_size CTAs each re-reading it.
                 # Exact only while every row of the block attends to the same
                 # key set, i.e. non-causal, unwindowed layers. Causal or
-                # windowed layers mask by row, so they stay unpacked.
-                pack_gqa = gqa_group_size > 1 and not causal and window_size == (-1, -1)
+                # windowed layers mask by row, so they stay unpacked, and so do
+                # layers with sinks, whose correction indexes the query heads.
+                sinks = self._block_attention_sinks(layer_idx)
+                pack_gqa = (
+                    gqa_group_size > 1 and not causal and window_size == (-1, -1) and sinks is None
+                )
                 if pack_gqa:
                     q_grouped = Q_bshd.reshape(
                         B, block_size, num_kv_heads_per_rank, gqa_group_size, head_dim
@@ -2138,7 +2154,10 @@ class DFlashForCausalLM(nn.Module):
                     cache_batch_idx=cache_batch_idx_i32,
                     causal=causal,
                     window_size=window_size,
+                    return_softmax_lse=sinks is not None,
                 )
+                if sinks is not None:
+                    out = dflash_apply_attention_sinks(*out, sinks)
                 if pack_gqa:
                     # Undo the packing: [B, group*blk, h_kv, d] -> [B, blk, h_q, d].
                     out = out.view(
@@ -2289,6 +2308,90 @@ class DFlashLagunaForCausalLM(DFlashForCausalLM):
             return attn_output
         gate = F.softplus(g_proj(gate_input).float()).to(attn_output.dtype)
         return (attn_output.unflatten(-1, (num_heads, head_dim)) * gate.unsqueeze(-1)).flatten(-2)
+
+
+def dflash_apply_attention_sinks(
+    out: torch.Tensor, softmax_lse: torch.Tensor, sinks: torch.Tensor
+) -> torch.Tensor:
+    """Block attention output with a learned per-head sink logit in the softmax denominator.
+
+    ``out`` ``[B, s_q, h, d]`` and ``softmax_lse`` ``[B, h, s_q]`` (natural-log sum of exponentials of the scaled
+    scores) come from flash-attn run without sinks; ``sinks`` ``[h]`` are logits on the same scale, as in
+    gpt-oss. A sink only enlarges each row's normalizer from Z to Z + exp(sink), so every attention weight, and
+    hence the output, shrinks by Z / (Z + exp(sink)) = sigmoid(lse - sink): exact, with no second pass.
+    """
+    scale = torch.sigmoid(softmax_lse - sinks.view(1, -1, 1))
+    return (out.float() * scale.transpose(1, 2).unsqueeze(-1)).to(out.dtype)
+
+
+# E2M1 code points, indexed by the 4-bit code (sign bit on top).
+_E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def dequantize_nvfp4_weight(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    dtype: torch.dtype,
+    device="cuda",
+) -> torch.Tensor:
+    """A ModelOpt NVFP4 checkpoint weight in ``dtype``, ``[rows, 2 * packed_cols]``.
+
+    ``weight`` packs two E2M1 codes per byte, low nibble first; ``weight_scale`` holds one E4M3 scale per group
+    of consecutive values in a row (16 for NVFP4), in the checkpoint's linear layout; ``weight_scale_2`` is the
+    per-tensor float32 scale.
+    """
+    packed = weight.to(device).view(torch.uint8)
+    rows, packed_cols = packed.shape
+    cols = 2 * packed_cols
+    scale = weight_scale.to(device).view(torch.float8_e4m3fn).float()
+    if scale.dim() != 2 or scale.shape[0] != rows or cols % scale.shape[1]:
+        raise ValueError(
+            f"NVFP4 weight_scale of shape {tuple(weight_scale.shape)} does not tile a {rows} x {cols} weight."
+        )
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device)
+    values = torch.stack((lut[(packed & 0xF).long()], lut[(packed >> 4).long()]), dim=-1)
+    values = values.view(rows, scale.shape[1], -1) * scale.unsqueeze(-1)
+    return (values * weight_scale_2.to(device).float()).view(rows, cols).to(dtype)
+
+
+def take_nvfp4_dequantized(weights: Dict, prefixes, dtype: torch.dtype) -> Dict:
+    """``weights`` with each ``<prefix>.weight`` that ships NVFP4 scales dequantized to ``dtype``.
+
+    For checkpoint tensors a drafter reads outside a quantized ``Linear`` (DFlash's ``fc``, DSpark's Markov
+    tables). Their scales are consumed. A prefix without ``weight_scale`` is left as it is.
+    """
+    for prefix in prefixes:
+        scale_key, scale_2_key = f"{prefix}.weight_scale", f"{prefix}.weight_scale_2"
+        if scale_key not in weights:
+            continue
+        if scale_2_key not in weights or f"{prefix}.weight" not in weights:
+            raise ValueError(
+                f"Drafter checkpoint ships {scale_key} without {prefix}.weight and {scale_2_key}; "
+                "cannot dequantize it as NVFP4."
+            )
+        weights = dict(weights)
+        weights[f"{prefix}.weight"] = dequantize_nvfp4_weight(
+            weights[f"{prefix}.weight"], weights.pop(scale_key), weights.pop(scale_2_key), dtype
+        )
+    return weights
 
 
 # Published DSpark drafters spell the head switches four different ways, and a

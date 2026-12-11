@@ -130,7 +130,12 @@ from .modeling_deepseekv4 import (
     _rename_deepseek_v4_ffn_subkey,
     fuse_megamoe_shared_experts,
 )
-from .modeling_dflash import TRTLLM_GEN_LSE_LN2, DFlashForCausalLM, resolve_dspark_head_config
+from .modeling_dflash import (
+    TRTLLM_GEN_LSE_LN2,
+    DFlashForCausalLM,
+    resolve_dspark_head_config,
+    take_nvfp4_dequantized,
+)
 from .modeling_speculative import (
     DSparkConfidenceHead,
     SpecDecOneEngineForCausalLM,
@@ -4568,6 +4573,11 @@ class _DSparkHeadMixin:
     them (:meth:`draft_confidence_logits`) for the verification scheduler.
     """
 
+    # Whether the backbone's block decode serves a drafter trained with causal
+    # in-block attention (``causal: true``). The GQA one does; see
+    # GQADSparkForCausalLM._get_attention_mask_args.
+    _causal_block_supported = False
+
     def _init_dspark_heads(
         self,
         cfg,
@@ -4580,6 +4590,15 @@ class _DSparkHeadMixin:
         # runs one slot past the block and reads the next request's anchor.
         # An explicit false still selects the legacy layout.
         shift_label = resolve_dspark_head_config(cfg, "shift_label")
+        if shift_label is None:
+            # NVIDIA's Nemotron-3.5-Lightning DSpark spells the layout
+            # ``sample_from_anchor``: false leaves the anchor slot unsampled, so
+            # slots 1..K carry the drafts (the legacy layout, shift_label off).
+            # Reading it as the shift layout drafts from the wrong slots and
+            # accepts almost nothing.
+            sample_from_anchor = resolve_dspark_head_config(cfg, "sample_from_anchor")
+            if sample_from_anchor is not None:
+                shift_label = bool(sample_from_anchor)
         self.shift_label = True if shift_label is None else bool(shift_label)
         self._dspark_markov_rank = int(resolve_dspark_head_config(cfg, "markov_rank") or 0)
         self._dspark_markov_head_type = str(
@@ -4611,14 +4630,16 @@ class _DSparkHeadMixin:
                 f"'{self._dspark_markov_head_type}'; only 'vanilla' is "
                 "supported (gated/rnn heads need per-step hidden features)."
             )
-        # The block decode only supports the non-causal DSpark convention.
-        # Legacy DFlash drafter configs (e.g. Laguna) also carry a causal field
-        # and handle it in the legacy decode path, which is why this check lives
-        # here rather than in the DFlash base.
-        if resolve_dspark_head_config(cfg, "causal"):
+        # The MLA block decode only supports the non-causal DSpark convention;
+        # the GQA one also serves causal drafters (NVIDIA's
+        # Nemotron-3.5-Lightning DSpark). Legacy DFlash drafter configs (e.g.
+        # Laguna) also carry a causal field and handle it in the legacy decode
+        # path, which is why this check lives here rather than in the DFlash
+        # base.
+        if resolve_dspark_head_config(cfg, "causal") and not self._causal_block_supported:
             raise ValueError(
-                "DSpark drafter sets causal=true; the block decode only "
-                "supports the non-causal DSpark convention."
+                f"DSpark drafter sets causal=true; the {type(self).__name__} block "
+                "decode only supports the non-causal DSpark convention."
             )
 
     @property
@@ -4712,6 +4733,25 @@ class _DSparkHeadMixin:
         would pick up a ``model.`` prefix and be dropped by partial loading.
         Returns the remaining weights and the extracted head weights.
         """
+        # NVFP4 drafter exports (NVIDIA's Nemotron-3.5-Lightning DSpark) quantize
+        # markov_w2 like a linear layer. The chain reads both tables in one
+        # dtype, so it is dequantized to markov_w1's.
+        markov_names = [
+            name
+            for canonical in ("markov_w1.weight", "markov_w2.weight")
+            for name in _DSPARK_HEAD_WEIGHT_ALIASES[canonical]
+        ]
+        w1 = next(
+            (weights[n] for n in _DSPARK_HEAD_WEIGHT_ALIASES["markov_w1.weight"] if n in weights),
+            None,
+        )
+        weights = take_nvfp4_dequantized(
+            weights,
+            [name[: -len(".weight")] for name in markov_names],
+            w1.dtype
+            if w1 is not None and w1.is_floating_point()
+            else self.model_config.torch_dtype,
+        )
         dspark_weights = {}
         consumed = set()
         for canonical, aliases in _DSPARK_HEAD_WEIGHT_ALIASES.items():
@@ -4781,6 +4821,8 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
     # _paged_ctx_cache is False here, so VANILLA is the only route to the arena.
     _default_attention_backend = "TRTLLM"
 
+    _causal_block_supported = True
+
     def __init__(
         self,
         draft_config,
@@ -4790,7 +4832,24 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         spec_max_draft_len: Optional[int] = None,
         spec_confidence_scheduling: bool = False,
     ):
+        # Per-head attention sinks (NVIDIA's Nemotron-3.5-Lightning DSpark) are
+        # applied by the VANILLA block decode only, so AUTO resolves to it.
+        declares_sinks = self._declares_attention_sinks(draft_config.pretrained_config)
+        if declares_sinks and dflash_attention_backend == "AUTO":
+            logger.info(
+                f"{type(self).__name__}: the drafter declares attention sinks, which only the VANILLA "
+                "block decode applies; attention_backend AUTO resolves to VANILLA."
+            )
+            dflash_attention_backend = "VANILLA"
         super().__init__(draft_config, dflash_attention_backend=dflash_attention_backend)
+        if declares_sinks and self.dflash_attention_backend != "VANILLA":
+            raise ValueError(
+                f"{type(self).__name__}: the drafter declares attention sinks (attention_sink_bias), which "
+                f"the {self.dflash_attention_backend} block decode does not apply; set "
+                "speculative_config.attention_backend to VANILLA."
+            )
+        # [num_layers, heads on this rank] float32, set by load_weights when the checkpoint ships sinks.
+        self._attention_sinks: Optional[torch.Tensor] = None
         # The worker embeds the speculative config's mask id when it has one, and that config also reads keys the
         # drafter config resolution does not (``dspark_noise_token_id``). Adopting it keeps the trained row of the id
         # the worker uses.
@@ -4805,25 +4864,31 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         )
 
     def _get_attention_mask_args(self, layer_idx):
-        """DSpark block attention is non-causal on every layer.
+        """DSpark block attention is non-causal on every layer, unless the drafter says it is causal.
 
-        The DFlash default reads a windowed sliding layer as causal. DSpark
-        drafters are trained non-causal (the heads refuse ``causal=true``, see
-        :class:`_DSparkHeadMixin`), and a windowed layer bounds both sides by
-        the window, as the HF flash path they are trained under does (see
-        ``dspark_layer_window_size``).
+        The DFlash default reads a windowed sliding layer as causal. DeepSpec
+        DSpark drafters are trained non-causal, and a windowed layer bounds
+        both sides by the window, as the HF flash path they are trained under
+        does (see ``dspark_layer_window_size``).
 
-        Explicit checkpoint metadata wins over this default: a config that
-        declares a causal window (``is_causal: true``, or the speculators
-        schema's ``sliding_window_non_causal: false``) keeps the DFlash
-        resolution, the causal windowed decode.
+        Explicit checkpoint metadata wins over this default. A drafter trained
+        with causal in-block attention (DSpark's ``causal: true``, e.g. in the
+        ``dflash_config`` of NVIDIA's Nemotron-3.5-Lightning DSpark, or the
+        top-level ``dflash_query_causal``) is causal on every layer, its window
+        bounding the left side only. A config that declares a causal window
+        (``is_causal: true``, or the speculators schema's
+        ``sliding_window_non_causal: false``) keeps the DFlash resolution, the
+        causal windowed decode.
         """
         base = super()._get_attention_mask_args(layer_idx)
+        layer_window = (
+            self._layer_windows[layer_idx] if layer_idx < len(self._layer_windows) else (-1, -1)
+        )
+        if self._declares_causal_block():
+            window_left = layer_window[0] if layer_window != (-1, -1) else base[1][0]
+            return True, ((window_left, 0) if window_left >= 0 else (-1, -1))
         if self._declares_causal_window():
             causal, _ = base
-            layer_window = (
-                self._layer_windows[layer_idx] if layer_idx < len(self._layer_windows) else (-1, -1)
-            )
             if not causal and layer_window[0] >= 0:
                 # The window comes from ``dflash_config.use_swa`` alone, which
                 # the DFlash default reads as a full-attention layer.
@@ -4831,6 +4896,24 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             return base
         _, (window_left, _) = base
         return False, (window_left, window_left)
+
+    def _resolve_block_attention(self, layer_idx: int) -> tuple[bool, tuple[int, int]]:
+        """The DFlash resolution, with a causal layer's window bounding the left side only.
+
+        The base swaps in the ``use_swa`` window, which bounds both sides; flash-attn would drop the right bound
+        of a causal layer anyway, but the other kernels take it as given.
+        """
+        causal, window_size = super()._resolve_block_attention(layer_idx)
+        if causal and window_size[1] > 0:
+            window_size = (window_size[0], 0)
+        return causal, window_size
+
+    def _declares_causal_block(self) -> bool:
+        """Whether the drafter was trained with causal in-block attention on every layer."""
+        return bool(
+            resolve_dspark_head_config(self.config, "causal")
+            or getattr(self.config, "dflash_query_causal", False)
+        )
 
     def _declares_causal_window(self) -> bool:
         """Whether the drafter config states that its sliding window is causal."""
@@ -4840,9 +4923,66 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         non_causal = getattr(self.config, "sliding_window_non_causal", None)
         return non_causal is not None and not bool(non_causal)
 
+    @staticmethod
+    def _declares_attention_sinks(pretrained_config) -> bool:
+        """Whether the drafter config declares per-head attention sinks (``attention_sink_bias``)."""
+        return bool(resolve_dspark_head_config(pretrained_config, "attention_sink_bias"))
+
+    def _block_attention_sinks(self, layer_idx: int) -> Optional[torch.Tensor]:
+        sinks = getattr(self, "_attention_sinks", None)
+        return None if sinks is None else sinks[layer_idx]
+
+    def _take_attention_sinks(self, weights: Dict) -> Dict:
+        """Pull the per-layer ``self_attn.attention_sink_bias`` tensors out of ``weights`` onto self.
+
+        Left in, they would pick up a ``model.`` prefix and be dropped by partial loading: the drafter would run
+        without its sinks, with no error and a lower acceptance rate.
+        """
+        pattern = re.compile(r"(?:model\.)?layers\.(\d+)\.self_attn\.attention_sink_bias")
+        found = {}
+        for key in weights:
+            match = pattern.fullmatch(key)
+            if match is not None:
+                found[int(match.group(1))] = key
+        if not found:
+            if self._declares_attention_sinks(self.config):
+                raise ValueError(
+                    f"{type(self).__name__}: the drafter config declares attention_sink_bias but the checkpoint "
+                    "ships no layers.<i>.self_attn.attention_sink_bias."
+                )
+            return weights
+        num_layers = len(self.model.layers)
+        if sorted(found) != list(range(num_layers)):
+            raise ValueError(
+                f"{type(self).__name__}: the checkpoint ships attention sinks for layers {sorted(found)}, "
+                f"expected one per draft layer (0..{num_layers - 1})."
+            )
+        if self.dflash_attention_backend != "VANILLA":
+            raise ValueError(
+                f"{type(self).__name__}: the checkpoint ships attention sinks, which the "
+                f"{self.dflash_attention_backend} block decode does not apply; set "
+                "speculative_config.attention_backend to VANILLA."
+            )
+        sinks = torch.stack([weights[found[i]].reshape(-1) for i in range(num_layers)]).float()
+        num_heads = self.config.num_attention_heads
+        if sinks.shape[1] != num_heads:
+            raise ValueError(
+                f"{type(self).__name__}: attention sinks have {sinks.shape[1]} entries per layer, expected "
+                f"num_attention_heads={num_heads}."
+            )
+        # The block decode runs this rank's query heads, a contiguous slice under plain TP.
+        heads_per_rank = self.model.layers[0].self_attn.num_heads
+        start = (
+            0 if heads_per_rank == num_heads else self.model_config.mapping.tp_rank * heads_per_rank
+        )
+        self._attention_sinks = sinks[:, start : start + heads_per_rank].contiguous().to("cuda")
+        consumed = set(found.values())
+        return {k: v for k, v in weights.items() if k not in consumed}
+
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
-        """Take the DSpark head weights, then hand the rest to DFlash."""
+        """Take the DSpark head weights and attention sinks, then hand the rest to DFlash."""
         weights, _ = self._take_dspark_head_weights(weights)
+        weights = self._take_attention_sinks(weights)
         # Checked before the load so a bad row fails early; placed after it, once ``fc`` (its device) exists.
         mask_row = self._trained_mask_row(weights)
         loaded = super().load_weights(weights, weight_mapper=weight_mapper, **kwargs)

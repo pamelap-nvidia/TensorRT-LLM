@@ -1489,6 +1489,17 @@ class DFlashWorker(SpecWorkerBase):
             # Holding the old pool's tensors across that writes freed memory.
             logger.info("DFlash: draft KV cache manager replaced, rebinding the ctx cache.")
             self._ctx_buf_inited = False
+            # Drop the old buffers before the new ones are sized and allocated.
+            # A private arena is dense in max_seq_len (15 GiB for a 6-layer GQA
+            # drafter at 64 slots x 40k positions) and was resident when the
+            # real KV cache was sized, so holding it while its replacement is
+            # allocated needs twice its size and runs out of memory; released,
+            # its cached segments serve the new allocation.
+            self._ctx_k_buf = None
+            self._ctx_v_buf = None
+            self._ctx_kv_buf = None
+            self._ctx_kv_ptrs = None
+            self._ctx_page_table = None
 
         # checkpoint's trained block width
         self._resolved_block_size = getattr(draft_model, "block_size", None) or (
