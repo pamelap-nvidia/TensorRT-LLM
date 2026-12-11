@@ -41,6 +41,14 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
+from .dflash_ctx_ring import (
+    DFLASH_CTX_RING_PAGE_SIZE,
+    dflash_ctx_ring_index,
+    dflash_ctx_ring_pages_per_slot,
+    dflash_ctx_ring_read_view,
+    dflash_ctx_ring_store_start,
+    dflash_ctx_ring_window_from_config,
+)
 from .interface import SpecMetadata, SpecWorkerBase
 from .spec_tail_kernels import (
     DraftBlockPlacement,
@@ -266,7 +274,10 @@ def validate_dflash_ctx_buffer_budget(
        Either way an oversized ``max_batch_size`` dies as a bare CUDA OOM.
        The buffer capacity is ``min(max_seq_len, max_position_embeddings)``
        -- the same clamp ``_lazy_init_ctx_buffers`` applies at allocation
-       time, so this estimate matches what it allocates.
+       time, so this estimate matches what it allocates. On the private
+       arena, a drafter that windows every layer (``dflash_config.use_swa``)
+       keeps a ring of its last positions instead when that is smaller
+       (``dflash_ctx_ring``).
 
     Args:
         max_batch_size: Configured maximum batch size (``None`` skips both
@@ -386,10 +397,26 @@ def validate_dflash_ctx_buffer_budget(
     extra_slots = _headroom(max_batch_size)
     pool_batch_slots = max_batch_size * seq_slot_micro_batches
     num_slots = pool_batch_slots + extra_slots + 1
+    # A drafter that windows every layer keeps a ring of its last positions per
+    # slot on the private arena instead of the whole sequence (dflash_ctx_ring).
+    capacity = max_ctx + block_size
+    capacity_formula = "(max_ctx + block_size)"
+    capacity_terms = f"({max_ctx} + {block_size})"
+    ring_window = (
+        None
+        if attention_backend in _PAGED_ATTENTION_BACKENDS
+        else dflash_ctx_ring_window_from_config(draft_config)
+    )
+    if ring_window is not None:
+        ring_pages = dflash_ctx_ring_pages_per_slot(ring_window, block_size, K)
+        if ring_pages * DFLASH_CTX_RING_PAGE_SIZE < capacity:
+            capacity = ring_pages * DFLASH_CTX_RING_PAGE_SIZE
+            capacity_formula = "ring_pages x page_size"
+            capacity_terms = f"{ring_pages} x {DFLASH_CTX_RING_PAGE_SIZE}"
     required = compute_dflash_ctx_buffer_bytes(
         pool_batch_slots,
-        max_ctx,
-        block_size,
+        capacity,
+        0,
         num_layers,
         num_kv_heads_per_rank,
         head_dim,
@@ -454,9 +481,9 @@ def validate_dflash_ctx_buffer_budget(
         f"{max_batch_size} need {required / gib:.2f} GiB per GPU, exceeding "
         f"{budget_desc} Size formula: "
         f"2 (K and V) x ({slot_formula}) x num_layers x "
-        "(max_ctx + block_size) x kv_heads_per_rank x head_dim x dtype_bytes "
-        f"= 2 x {num_slots} x {num_layers} x ({max_ctx} + "
-        f"{block_size}) x {num_kv_heads_per_rank} x {head_dim} x "
+        f"{capacity_formula} x kv_heads_per_rank x head_dim x dtype_bytes "
+        f"= 2 x {num_slots} x {num_layers} x {capacity_terms} x "
+        f"{num_kv_heads_per_rank} x {head_dim} x "
         f"{dtype_bytes}. With the current settings, {remedy}."
     )
     if attention_backend == "TRTLLM":
@@ -922,6 +949,11 @@ class DFlashWorker(SpecWorkerBase):
         self._max_ctx = 0
         self._ctx_k_buf = None  # [max_batch+1, L, max_ctx+block, nkv, hd]
         self._ctx_v_buf = None
+        # (page_size, pages_per_slot, window_left) when the private VANILLA
+        # arena is a windowed ring (dflash_ctx_ring): _ctx_k_buf / _ctx_v_buf
+        # are then [slots * pages_per_slot, L, page_size, nkv, hd].
+        self._ctx_ring = None
+        self._ctx_ring_cols = None  # arange(pages_per_slot), for the read view
         # Set by _lazy_init_ctx_buffers; every context write switches on the
         # cache layout rather than on which kernel reads it.
         self._ctx_paged = False
@@ -1177,6 +1209,35 @@ class DFlashWorker(SpecWorkerBase):
         return self._vocab_parallel.head.argmax(
             local_block.reshape(-1, shard), out_dtype=torch.int32
         ).view(num_gens, block_len)
+
+    def _ctx_ring_geometry(self, draft_model, kv_factor: int) -> Optional[Tuple[int, int, int]]:
+        """``(page_size, pages_per_slot, window_left)`` of a windowed private arena, or None for a dense one.
+
+        Applies when the drafter reads its context through the base VANILLA block
+        decode and every draft layer attends a finite left window
+        (``ctx_ring_window_left``), and when the ring is smaller than the dense
+        slot. ``TRTLLM_DFLASH_DENSE_CTX_ARENA=1`` keeps the dense arena.
+        """
+        if kv_factor != 2 or os.environ.get("TRTLLM_DFLASH_DENSE_CTX_ARENA", "0") == "1":
+            return None
+        window_left_of = getattr(draft_model, "ctx_ring_window_left", None)
+        window_left = window_left_of() if callable(window_left_of) else None
+        if not isinstance(window_left, int) or window_left < 0:
+            return None
+        pages_per_slot = dflash_ctx_ring_pages_per_slot(
+            window_left, self._compute_block_size, self._draft_tokens_per_req - 1
+        )
+        if pages_per_slot * DFLASH_CTX_RING_PAGE_SIZE >= self._max_ctx + self._compute_block_size:
+            return None
+        return DFLASH_CTX_RING_PAGE_SIZE, pages_per_slot, window_left
+
+    def _store_context_kv_ring(self, slots, positions, k, v) -> None:
+        """Scatter context K/V rows ``[n, L, nkv, hd]`` for ``positions`` of ``slots`` into the ring."""
+        ring_page, ring_pages, _ = self._ctx_ring
+        pages, offsets = dflash_ctx_ring_index(slots, positions, ring_page, ring_pages)
+        self._ctx_k_buf[pages, :, offsets] = k
+        if v is not None:
+            self._ctx_v_buf[pages, :, offsets] = v
 
     def _check_ctx_arena_fits(self, capacity, num_slots, L, nkv, hd, dtype, kv_factor=2):
         """Fail with the arithmetic before allocating the drafter context arena.
@@ -1632,6 +1693,8 @@ class DFlashWorker(SpecWorkerBase):
             draft_model, "_paged_ctx_cache", False
         )
         self._ctx_paged = use_paged
+        self._ctx_ring = None
+        self._ctx_ring_cols = None
         if use_paged:
             # FA4 pages, but on the private arena with its own kernel.
             pool = (
@@ -1741,9 +1804,22 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_kv_last_page_len = torch.full(
                 (num_slots,), page_size, dtype=torch.int32, device="cuda"
             )
-        else:  # dense private arena (VANILLA, unpaged)
-            self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
-            kv_shape = (num_slots, L, capacity, nkv, hd)
+        else:  # private arena (VANILLA, unpaged): a windowed ring, or dense
+            self._ctx_ring = self._ctx_ring_geometry(draft_model, kv_factor)
+            if self._ctx_ring is not None:
+                ring_page, ring_pages, window_left = self._ctx_ring
+                self._check_ctx_arena_fits(
+                    ring_page * ring_pages, num_slots, L, nkv, hd, dtype, kv_factor
+                )
+                kv_shape = (num_slots * ring_pages, L, ring_page, nkv, hd)
+                self._ctx_ring_cols = torch.arange(ring_pages, dtype=torch.long, device="cuda")
+                logger.info(
+                    f"DFlash: drafter ctx arena is a {window_left + 1}-position window ring of "
+                    f"{ring_pages} x {ring_page} positions per slot instead of {capacity}."
+                )
+            else:
+                self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
+                kv_shape = (num_slots, L, capacity, nkv, hd)
             self._ctx_k_buf = torch.zeros(kv_shape, dtype=dtype, device="cuda")
             # An MLA drafter stores one latent per token; leaving _ctx_v_buf as
             # None is what tells the write paths below there is no V half.
@@ -2321,7 +2397,15 @@ class DFlashWorker(SpecWorkerBase):
                 cache_dtype = (
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
                 )
-                chunk_proj_cast = chunk_proj[:actual].to(cache_dtype)
+                # A ring keeps the chunk's last ring-full of positions; the ones
+                # below are older than any window and their pages are reused by
+                # the tail, so they are neither projected nor stored.
+                store_from = (
+                    cur
+                    if self._ctx_ring is None
+                    else dflash_ctx_ring_store_start(cur, end, *self._ctx_ring[:2])
+                )
+                chunk_proj_cast = chunk_proj[store_from - cur : actual].to(cache_dtype)
                 ctx_len_updates[slot] = end
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk
                 # so decode iters can read without re-projecting.
@@ -2335,10 +2419,12 @@ class DFlashWorker(SpecWorkerBase):
                 # from the numbering the queries use (RoPE attention depends
                 # only on position differences, so the uniform slot-local
                 # renumbering is exact).
-                local_pos = torch.arange(cur, end, dtype=torch.long, device="cuda")
+                local_pos = torch.arange(store_from, end, dtype=torch.long, device="cuda")
                 chunk_k, chunk_v = draft_model.precompute_context_kv(chunk_proj_cast, local_pos)
                 # chunk_k/v: [actual, L, nkv, hd] → [L, actual, nkv, hd]
-                if self._ctx_paged:
+                if self._ctx_ring is not None:
+                    self._store_context_kv_ring(slot, local_pos, chunk_k, chunk_v)
+                elif self._ctx_paged:
                     # Manager block tables are keyed by batch position, the
                     # private arena's by slot. See _ctx_paged_index_args.
                     row = i if self._ctx_block_tables is not None else slot
@@ -3126,7 +3212,9 @@ class DFlashWorker(SpecWorkerBase):
                     v_new.mul_(mask_bc)
                 slot_long = slot_flat.long()
                 col_long = col_flat.long()
-                if self._ctx_paged:
+                if self._ctx_ring is not None:
+                    self._store_context_kv_ring(slot_long, col_long, k_new, v_new)
+                elif self._ctx_paged:
                     if self._ctx_block_tables is not None:
                         # Batch positions of the gen requests, matching the
                         # per-request block table's row order.
@@ -3168,6 +3256,18 @@ class DFlashWorker(SpecWorkerBase):
                     )
                 )
                 ctx_page_table = self._ctx_block_tables_read
+            elif self._ctx_ring is not None:
+                # flash-attn reads each slot's ring through a block table that
+                # starts at its window's first page; the lengths count from it.
+                ring_page, ring_pages, window_left = self._ctx_ring
+                ctx_page_table, num_ctx_per_req_t = dflash_ctx_ring_read_view(
+                    slots,
+                    num_ctx_per_req_t,
+                    window_left,
+                    ring_page,
+                    ring_pages,
+                    self._ctx_ring_cols,
+                )
             noise_embedding = noise_embed_2d
             query_positions = query_position_ids.long()
 

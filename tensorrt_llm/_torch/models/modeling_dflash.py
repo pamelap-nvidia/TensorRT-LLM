@@ -42,6 +42,7 @@ from ..speculative.dflash_attention import (
     get_dflash_paged_append,
     get_dflash_trtllm_gen_ops,
 )
+from ..speculative.dflash_ctx_ring import dflash_ctx_ring_block_index
 from ..speculative.interface import SpeculativeDecodingMode
 from ..speculative.spec_tail_kernels import DraftBlockPlacement
 from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, register_draft_model
@@ -1699,6 +1700,24 @@ class DFlashForCausalLM(nn.Module):
             window_size = swa_window
         return causal, window_size
 
+    def ctx_ring_window_left(self) -> Optional[int]:
+        """Left window a ring context arena must keep for this drafter, or None for a dense arena.
+
+        The VANILLA block decode reads a windowed ring (``dflash_ctx_ring``) when
+        every draft layer attends a finite left window: then no query reaches
+        further back than the largest of them. A drafter that reads the arena
+        through its own ``dflash_forward`` keeps the dense layout.
+        """
+        if type(self).dflash_forward is not DFlashForCausalLM.dflash_forward:
+            return None
+        if self.dflash_attention_backend != "VANILLA" or self._uses_lilicorr:
+            return None
+        num_layers = len(self.model.layers)
+        lefts = [self._resolve_block_attention(i)[1][0] for i in range(num_layers)]
+        if not lefts or min(lefts) < 0:
+            return None
+        return max(lefts)
+
     def validate_block_attention_windows(self) -> list[str]:
         """Report how the TRTLLM block decode serves each draft layer's mask.
 
@@ -1878,9 +1897,14 @@ class DFlashForCausalLM(nn.Module):
             noise_embedding: [B, block_size, hidden_size]
             query_positions: [B, block_size]
             num_ctx_per_req: [B] — per-batch context length in the pool
-            ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
-            ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
+                (VANILLA ring: counted from the first page of the row's
+                ``ctx_page_table``)
+            ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]; a
+                VANILLA ring is [slots*pages, L, page, nkv, hd]
+            ctx_v_cache: as ``ctx_k_cache``
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
+            ctx_page_table: paged backends' page table; with VANILLA, the
+                ring's [B, pages] int32 block table (None: dense arena)
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
@@ -1991,12 +2015,23 @@ class DFlashForCausalLM(nn.Module):
                 block_size,
                 need_batch_indices=False,
             )
-            append_batch_indices = (
-                cache_batch_idx_i32.view(-1, 1).expand(-1, block_size).reshape(-1).long()
-            )
-            append_positions = (
-                (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
-            )
+            if ctx_page_table is not None:
+                # Windowed ring (dflash_ctx_ring): row i of ctx_page_table maps
+                # request i's window pages and cache_seqlens count from the
+                # first of them, so a block column resolves to (page, offset).
+                append_batch_indices, append_positions = dflash_ctx_ring_block_index(
+                    ctx_page_table,
+                    cache_seqlens_i32,
+                    self._dflash_block_offsets,
+                    ctx_k_cache.size(2),
+                )
+            else:
+                append_batch_indices = (
+                    cache_batch_idx_i32.view(-1, 1).expand(-1, block_size).reshape(-1).long()
+                )
+                append_positions = (
+                    (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
+                )
 
         # Flatten query positions once for the fused QK-norm-RoPE kernel.
         query_positions_flat_i32 = query_positions.reshape(-1).to(torch.int32)
@@ -2220,12 +2255,15 @@ class DFlashForCausalLM(nn.Module):
                     )
                 else:
                     q_in = Q_bshd
+                # A ring is read as a paged cache through ctx_page_table;
+                # flash-attn takes no batch index with a block table.
                 out = flash_attention(
                     q=q_in,
                     k_cache=layer_k_cache,
                     v_cache=layer_v_cache,
                     cache_seqlens=seq_lens_after,
-                    cache_batch_idx=cache_batch_idx_i32,
+                    cache_batch_idx=None if ctx_page_table is not None else cache_batch_idx_i32,
+                    block_table=ctx_page_table,
                     causal=causal,
                     window_size=window_size,
                     return_softmax_lse=sinks is not None,
