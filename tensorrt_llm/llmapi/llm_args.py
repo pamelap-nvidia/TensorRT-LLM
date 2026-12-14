@@ -4843,6 +4843,12 @@ class DSparkDecodingConfig(DecodingBaseConfig):
     # attributes travel with the resolved config but are not public arguments.
     _draft_model_config: Optional[dict] = PrivateAttr(default=None)
     _draft_weights_in_target: bool = PrivateAttr(default=False)
+    # Set once a standalone drafter is built and has resolved attention_backend
+    # (record_drafter_ctx_storage: by SpecDecOneEngineForCausalLM on the model's
+    # config, by update_spec_config_from_loaded_model on the engine's): True when
+    # the worker keeps the drafter's context in its own arena, so no separate
+    # draft KV cache is allocated (should_use_separate_draft_kv_cache).
+    _drafter_keeps_private_ctx_arena: bool = PrivateAttr(default=False)
 
     @property
     def needs_separate_draft_weights(self) -> bool:

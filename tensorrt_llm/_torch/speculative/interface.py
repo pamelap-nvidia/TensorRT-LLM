@@ -223,12 +223,39 @@ def should_use_separate_draft_kv_cache(spec_config) -> bool:
     if (spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target):
         return False
+    # ... unless its drafter keeps the context in the worker's private arena,
+    # as DFlash does on VANILLA and FA4 above (the GQA drafter on VANILLA).
+    # The drafter resolves attention_backend AUTO itself, so this is recorded
+    # once the drafter is built (record_drafter_ctx_storage).
+    if (spec_config.spec_dec_mode.is_dspark() and getattr(
+            spec_config, "_drafter_keeps_private_ctx_arena", False)):
+        return False
     # Suffix automaton (SA) drafts from a dedicated suffix-automaton state pool
     # and never reads a paged draft KV cache manager, so it needs no separate
     # draft KV cache despite reaching this one-engine path.
     if spec_config.spec_dec_mode.is_sa():
         return False
     return spec_config._allow_separate_draft_kv_cache
+
+
+def record_drafter_ctx_storage(spec_config, draft_model) -> None:
+    """Note where a built standalone DSpark drafter keeps its context K/V.
+
+    Call it after the drafter is constructed and before anything asks
+    should_use_separate_draft_kv_cache: the drafter resolves its
+    attention_backend (AUTO included) only then. A drafter that does not
+    declare ``keeps_private_ctx_arena`` keeps the separate draft KV cache.
+
+    Two configs need it: the model's, for the worker's own flag, and the
+    engine's, which the KV cache creator reads. The model is usually built from
+    a deep copy of the engine's config (create_model_with_meta_tensors), so the
+    engine records it again after loading (update_spec_config_from_loaded_model).
+    """
+    if (spec_config is None or not spec_config.spec_dec_mode.is_dspark()
+            or spec_config.draft_is_embedded_in_target):
+        return
+    spec_config._drafter_keeps_private_ctx_arena = bool(
+        getattr(draft_model, "keeps_private_ctx_arena", False))
 
 
 def draft_prompt_lookahead(spec_config) -> Optional[int]:

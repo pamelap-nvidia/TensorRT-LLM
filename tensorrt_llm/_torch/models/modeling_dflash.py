@@ -594,6 +594,20 @@ class DFlashForCausalLM(nn.Module):
         helix CP, merging the ranks' partial attention."""
         return False
 
+    @property
+    def keeps_private_ctx_arena(self) -> bool:
+        """Whether the worker keeps this drafter's context K/V in its own arena
+        and never reads a draft KV cache manager's pool.
+
+        Mirrors DFlashWorker._lazy_init_ctx_buffers: an unpaged drafter on
+        VANILLA keeps its context in the worker's private arena (a window ring
+        or dense in max_seq_len), and FA4 pages it on that arena for its own
+        kernel. TRTLLM, and a drafter that pages its context itself
+        (``_paged_ctx_cache``), read the manager's pages.
+        """
+        backend = self.dflash_attention_backend
+        return backend == "FA4" or (backend != "TRTLLM" and not self._paged_ctx_cache)
+
     @classmethod
     def _resolve_auto_attention_backend(cls) -> str:
         """Turn ``AUTO`` into a concrete backend for this drafter family."""

@@ -4,6 +4,8 @@
 
 TRTLLM borrows the managed paged pool. VANILLA and FA4 own private context
 buffers and must not allocate a redundant manager or be gated on its capacity.
+Standalone DSpark follows the same rule once its built drafter says where it
+keeps its context.
 """
 
 from types import SimpleNamespace
@@ -11,8 +13,11 @@ from typing import Optional
 
 import pytest
 
-from tensorrt_llm._torch.speculative.interface import should_use_separate_draft_kv_cache
-from tensorrt_llm.llmapi import DFlashDecodingConfig, EagleDecodingConfig
+from tensorrt_llm._torch.speculative.interface import (
+    record_drafter_ctx_storage,
+    should_use_separate_draft_kv_cache,
+)
+from tensorrt_llm.llmapi import DFlashDecodingConfig, DSparkDecodingConfig, EagleDecodingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -50,6 +55,103 @@ def test_eagle3_one_model_still_gets_a_separate_draft_kv_cache():
     config = EagleDecodingConfig(max_draft_len=3, speculative_model="/tmp/eagle3-draft")
     assert config.spec_dec_mode.is_eagle3_one_model()
     assert should_use_separate_draft_kv_cache(config) is True
+
+
+@pytest.mark.parametrize(
+    ("keeps_private_ctx_arena", "uses_separate_cache"),
+    [(True, False), (False, True), (None, True)],
+    ids=["private-arena", "managed-pages", "undeclared"],
+)
+def test_standalone_dspark_draft_cache_follows_its_built_drafter(
+    keeps_private_ctx_arena: Optional[bool], uses_separate_cache: bool
+) -> None:
+    """AUTO resolves in the drafter, so the decision waits for the built drafter."""
+    config = DSparkDecodingConfig(max_draft_len=3)
+    assert config.spec_dec_mode.is_dspark()
+    assert not config.draft_is_embedded_in_target
+    assert config.attention_backend == "AUTO"
+    # Nothing is known before the drafter is built: keep the cache.
+    assert should_use_separate_draft_kv_cache(config) is True
+    drafter = (
+        SimpleNamespace()
+        if keeps_private_ctx_arena is None
+        else SimpleNamespace(keeps_private_ctx_arena=keeps_private_ctx_arena)
+    )
+    record_drafter_ctx_storage(config, drafter)
+    assert should_use_separate_draft_kv_cache(config) is uses_separate_cache
+
+
+def test_dspark_explicit_cache_opt_out_is_preserved() -> None:
+    config = DSparkDecodingConfig(max_draft_len=3)
+    config._allow_separate_draft_kv_cache = False
+    record_drafter_ctx_storage(config, SimpleNamespace(keeps_private_ctx_arena=False))
+    assert should_use_separate_draft_kv_cache(config) is False
+
+
+def test_recording_a_drafter_leaves_other_modes_alone() -> None:
+    private = SimpleNamespace(keeps_private_ctx_arena=True)
+    dflash = DFlashDecodingConfig(max_draft_len=7, attention_backend="TRTLLM")
+    record_drafter_ctx_storage(dflash, private)
+    assert should_use_separate_draft_kv_cache(dflash) is True
+    eagle = EagleDecodingConfig(max_draft_len=3, speculative_model="/tmp/eagle3-draft")
+    record_drafter_ctx_storage(eagle, private)
+    assert should_use_separate_draft_kv_cache(eagle) is True
+    record_drafter_ctx_storage(None, private)
+
+
+def test_the_engine_config_learns_it_from_the_loaded_model() -> None:
+    """The model is built from a deep copy of the engine's config (create_model_with_meta_tensors),
+    so what the drafter records there never reaches the config the KV cache creator reads: the
+    engine records it again from the loaded model."""
+    import copy
+
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
+
+    engine_config = DSparkDecodingConfig(max_draft_len=3)
+    model_config = copy.deepcopy(engine_config)
+    drafter = SimpleNamespace(keeps_private_ctx_arena=True)
+    record_drafter_ctx_storage(model_config, drafter)
+    assert should_use_separate_draft_kv_cache(model_config) is False
+    assert should_use_separate_draft_kv_cache(engine_config) is True
+
+    target = SimpleNamespace(architectures=["NemotronHForCausalLM"])
+    update_spec_config_from_loaded_model(
+        engine_config, SimpleNamespace(config=target, draft_config=None, draft_model=drafter)
+    )
+    assert should_use_separate_draft_kv_cache(engine_config) is False
+    # A loaded model without a drafter leaves what was recorded alone.
+    update_spec_config_from_loaded_model(engine_config, SimpleNamespace(config=target))
+    assert should_use_separate_draft_kv_cache(engine_config) is False
+
+
+@pytest.mark.parametrize(
+    ("backend", "paged_ctx_cache", "private"),
+    [
+        ("VANILLA", False, True),  # the worker's window ring or dense arena
+        ("FA4", False, True),  # paged, but on the worker's own arena
+        ("TRTLLM", False, False),  # the manager's pages
+        ("VANILLA", True, False),  # a drafter that pages its context (MLA)
+        ("CUTEDSL", True, False),
+    ],
+)
+def test_drafter_reports_where_the_worker_keeps_its_context(
+    backend: str, paged_ctx_cache: bool, private: bool
+) -> None:
+    from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+
+    drafter = SimpleNamespace(dflash_attention_backend=backend, _paged_ctx_cache=paged_ctx_cache)
+    assert DFlashForCausalLM.keeps_private_ctx_arena.fget(drafter) is private
+
+
+def test_dspark_drafter_families_declare_their_context_paging() -> None:
+    """GQA DSpark on VANILLA keeps the private arena; MLA DSpark pages its context."""
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        GQADSparkForCausalLM,
+        MLADSparkForCausalLM,
+    )
+
+    assert GQADSparkForCausalLM._paged_ctx_cache is False
+    assert MLADSparkForCausalLM._paged_ctx_cache is True
 
 
 @pytest.mark.parametrize(

@@ -37,6 +37,7 @@ from ..pyexecutor.dwdp import get_global_dwdp_manager
 from ..pyexecutor.guided_decoder import CapturableGuidedDecoder
 from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import (SpecMetadata, get_spec_worker,
+                           record_drafter_ctx_storage,
                            should_use_separate_draft_kv_cache)
 from ..speculative.interface import SpeculativeDecodingMode
 from ..utils import AuxStreamType, is_torch_compiling
@@ -2182,9 +2183,6 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                     self.draft_config = _replacement_mtp_model_config(
                         model_config)
 
-                self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(
-                    spec_config)
-
                 # A drafter of another checkpoint shares extra_attrs: it must
                 # not build the target's declared decode kernels.
                 with hidden_extra_attrs(
@@ -2201,6 +2199,14 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 if (spec_config.spec_dec_mode.is_parallel_draft()
                     ) and self.draft_model is not None:
                     self.draft_model.logits_processor = self.logits_processor
+                # Only now: a standalone DSpark drafter resolves its
+                # attention_backend on construction, and where it then keeps its
+                # context decides whether a draft KV cache is read at all. This
+                # config may be a deep copy of the engine's, which learns it in
+                # update_spec_config_from_loaded_model.
+                record_drafter_ctx_storage(spec_config, self.draft_model)
+                self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(
+                    spec_config)
 
             # spec_worker is created for all one-engine modes (MTP, Eagle3, SA)
             self.spec_worker = get_spec_worker(

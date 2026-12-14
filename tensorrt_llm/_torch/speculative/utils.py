@@ -20,7 +20,7 @@ from ..pyexecutor.config_utils import (is_glm5_next, is_nemotron_hybrid,
                                        match_nemotron_h_layer_types)
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
-from ..speculative.interface import SpecMetadata
+from ..speculative.interface import SpecMetadata, record_drafter_ctx_storage
 from .dflash import DFlashSpecMetadata, DFlashWorker
 from .draft_target import (DraftTargetOneModelSpecMetadata,
                            DraftTargetOneModelWorker)
@@ -1002,12 +1002,21 @@ def update_spec_config_from_model_config(spec_config,
 
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
-    """Populate spec config fields from loaded target and draft model configs."""
+    """Populate spec config fields from loaded target and draft model configs.
+
+    The model is usually built from a deep copy of its config
+    (create_model_with_meta_tensors), so what the drafter recorded while it was
+    built is copied here onto the engine's config, the one the KV cache creator
+    reads.
+    """
     update_spec_config_from_model_config(spec_config, model.config)
     draft_config = getattr(model, 'draft_config', None)
     if draft_config is not None:
         update_spec_config_from_draft_model_config(
             spec_config, draft_config.pretrained_config)
+    draft_model = getattr(model, 'draft_model', None)
+    if draft_model is not None:
+        record_drafter_ctx_storage(spec_config, draft_model)
 
 
 @dataclass
