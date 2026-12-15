@@ -4160,6 +4160,28 @@
           "title": "Mamba Ssm Cache Dtype",
           "type": "string"
         },
+        "mamba_ssm_fp32_heads": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Mamba2 heads whose SSM state stays in float32 while the other heads use the float16 cache: a mapping from Mamba layer index to head indices (before tensor-parallel sharding), or the path of a JSON file holding one. Meant for heads that decay too slowly for a float16 state rounded to nearest. Requires mamba_ssm_cache_dtype='float16' without stochastic rounding and the V2 KV cache manager; not supported with speculative decoding, disaggregated serving or torch.compile.",
+          "title": "Mamba Ssm Fp32 Heads"
+        },
         "mamba_ssm_philox_rounds": {
           "default": 10,
           "description": "Number of Philox rounds for stochastic rounding PRNG. Higher values give better randomness but increase compute cost. Only used when mamba_ssm_stochastic_rounding is enabled.",

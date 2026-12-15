@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import json
+import os
 from collections.abc import Mapping as AbcMapping
 from typing import TYPE_CHECKING, List, Optional, Protocol, Sequence, Union
 
@@ -345,6 +347,74 @@ class SSMStatePoolGeometry:
             raise ValueError(
                 "SSM state geometry requires a layout and two positive dimensions"
             )
+
+
+MAMBA2_FP32_HEADS_LAYOUT = "mamba2_fp32_heads"
+
+
+@dataclasses.dataclass(frozen=True)
+class Mamba2Fp32HeadsGeometry(SSMStatePoolGeometry):
+    """Float16 Mamba2 SSM pool whose listed heads keep a float32 state.
+
+    ``fp32_heads`` pairs each Mamba layer index with the heads (before TP
+    sharding) it keeps in float32. A slot packs the layer's local float32 heads
+    first and its float16 heads after them (see
+    ``tensorrt_llm/_torch/modules/mamba/fp32_heads_state.py``); ``shape`` gives
+    every head the extra rows that packing needs.
+    """
+
+    fp32_heads: tuple[tuple[int, tuple[int, ...]], ...] = ()
+
+
+def local_fp32_heads(heads: Sequence[int], nheads: int, tp_size: int,
+                     tp_rank: int) -> list[int]:
+    """The heads of ``heads`` that TP rank ``tp_rank`` owns, as local indices."""
+    per_rank = nheads // tp_size
+    first = tp_rank * per_rank
+    return sorted(h - first for h in heads if first <= h < first + per_rank)
+
+
+def build_mamba2_fp32_heads_geometry(
+        model_config, fp32_heads: Union[str, os.PathLike,
+                                        AbcMapping]) -> Mamba2Fp32HeadsGeometry:
+    """Pool geometry for ``kv_cache_config.mamba_ssm_fp32_heads``.
+
+    ``fp32_heads`` maps Mamba layer indices to head indices, or is the path of
+    a JSON file holding that mapping.
+    """
+    if isinstance(fp32_heads, (str, os.PathLike)):
+        with open(fp32_heads) as f:
+            fp32_heads = json.load(f)
+    params = extract_mamba_kv_cache_params(
+        model_config.pretrained_config, quant_config=model_config.quant_config)
+    nheads, head_dim = params.num_heads, params.head_dim
+    mamba_layers = params.mamba_layer_mask
+    heads_by_layer = {}
+    for layer, heads in fp32_heads.items():
+        layer = int(layer)
+        if not 0 <= layer < len(mamba_layers) or not mamba_layers[layer]:
+            raise ValueError(
+                f"mamba_ssm_fp32_heads: layer {layer} is not a Mamba layer")
+        heads = tuple(sorted({int(h) for h in heads}))
+        if any(not 0 <= h < nheads for h in heads):
+            raise ValueError(f"mamba_ssm_fp32_heads: layer {layer} lists a "
+                             f"head outside [0, {nheads})")
+        if heads:
+            heads_by_layer[layer] = heads
+    tp_size = mamba_effective_tp_size(model_config.mapping)
+    per_rank = nheads // tp_size
+    most = max((len(local_fp32_heads(heads, nheads, tp_size, rank))
+                for heads in heads_by_layer.values()
+                for rank in range(tp_size)),
+               default=0)
+    # A float32 head takes the room of two float16 heads; spread the extra
+    # head_dim rows of each over the rank's heads.
+    extra_rows = -(-most * head_dim // per_rank)
+    return Mamba2Fp32HeadsGeometry(
+        layout=MAMBA2_FP32_HEADS_LAYOUT,
+        dtype=torch.float16,
+        shape=(head_dim + extra_rows, params.state_size),
+        fp32_heads=tuple(sorted(heads_by_layer.items())))
 
 
 def resolve_ssm_cache_dtype(config):

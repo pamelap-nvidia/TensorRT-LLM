@@ -63,7 +63,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
+from .config_utils import (SSMStatePoolGeometry,
+                           build_mamba2_fp32_heads_geometry, is_hybrid_linear,
                            is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
@@ -207,11 +208,35 @@ def effective_mamba_ssm_cache_dtype(config: ModelConfig,
     return str_dtype_to_torch(mamba_ssm_cache_dtype)
 
 
+def _mamba_ssm_fp32_heads(llm_args):
+    """kv_cache_config.mamba_ssm_fp32_heads, refused where the packed pool is
+    not read: the speculative, disaggregated and torch.compile paths."""
+    fp32_heads = llm_args.kv_cache_config.mamba_ssm_fp32_heads
+    if fp32_heads is None:
+        return None
+    unsupported = [
+        name for name, used in (
+            ("speculative decoding",
+             getattr(llm_args, "speculative_config", None) is not None),
+            ("disaggregated serving",
+             getattr(llm_args, "cache_transceiver_config", None) is not None),
+            ("torch.compile",
+             getattr(llm_args, "torch_compile_config", None) is not None),
+        ) if used
+    ]
+    if unsupported:
+        raise ValueError(
+            "kv_cache_config.mamba_ssm_fp32_heads does not support " +
+            ", ".join(unsupported))
+    return fp32_heads
+
+
 def validate_and_set_mamba_ssm_cache_dtype(
         config: ModelConfig,
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
-        mamba_ssm_philox_rounds: int = 10) -> None:
+        mamba_ssm_philox_rounds: int = 10,
+        mamba_ssm_fp32_heads=None) -> None:
     mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
         config, mamba_ssm_cache_dtype)
     target = getattr(config, "modeling_v2_target", None)
@@ -228,6 +253,19 @@ def validate_and_set_mamba_ssm_cache_dtype(
             raise ValueError(
                 "Target SSM state geometry dtype differs from the requested cache dtype"
             )
+    if mamba_ssm_fp32_heads is not None:
+        if geometry is not None:
+            raise ValueError(
+                "mamba_ssm_fp32_heads cannot be combined with the SSM state "
+                "geometry the selected target declares")
+        if mamba_ssm_cache_dtype != torch.float16:
+            raise ValueError(
+                "mamba_ssm_fp32_heads requires mamba_ssm_cache_dtype='float16'")
+        if mamba_ssm_stochastic_rounding:
+            raise ValueError("mamba_ssm_fp32_heads rounds the float16 heads to "
+                             "nearest; set mamba_ssm_stochastic_rounding=False")
+        geometry = build_mamba2_fp32_heads_geometry(config,
+                                                    mamba_ssm_fp32_heads)
     if mamba_ssm_cache_dtype == torch.int8 and geometry is None:
         raise ValueError(
             "mamba_ssm_cache_dtype='int8' requires the selected target to declare "
@@ -2062,7 +2100,8 @@ class ModelLoader:
         validate_and_set_mamba_ssm_cache_dtype(
             config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
             self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
-            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
+            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds,
+            _mamba_ssm_fp32_heads(self.llm_args))
 
         # Allow overriding the number of layers via environment variable
         # Note: This is kept for backward compatibility, but model_kwargs is preferred
