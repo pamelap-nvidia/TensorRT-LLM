@@ -32,7 +32,7 @@ Sharing an implementation does not make their deployment configurations intercha
 
 The Qwen3.8 MoE FP8 checkpoint quantizes the routed expert projections to FP8 (E4M3) with 128x128 weight block scales and dynamic activation scaling. Attention, GDN projections, shared experts, routers, embeddings, and the LM head are excluded from quantization and retain their checkpoint dtypes.
 
-The serving configuration controls the attention KV-cache dtype and GDN recurrent-state dtype independently through `kv_cache_config.dtype` and `kv_cache_config.mamba_ssm_cache_dtype`. The GDN state supports `auto`, `float16`, `bfloat16`, and `float32`, and `int8` for the Qwen3.8-27B modeling_v2 target described below.
+The serving configuration controls the attention KV-cache dtype and GDN recurrent-state dtype independently through `kv_cache_config.dtype` and `kv_cache_config.mamba_ssm_cache_dtype`. The GDN state supports `auto`, `float16`, `bfloat16`, and `float32`, and `int8` for the Qwen3.8-27B modeling_v2 targets described below.
 
 ## Support Status
 
@@ -177,18 +177,21 @@ After the server is set up, the client can now send prompt requests to the serve
 
 ## Qwen3.8-27B NVFP4 on RTX PRO 6000 Blackwell
 
-On one RTX PRO 6000 Blackwell (SM120), Qwen3.8-27B NVFP4 can run on an experimental modeling_v2 target instead of the built-in implementation. The target is used when `modeling_v2` is `auto` (the default) or `require` and all of the following hold:
+On RTX PRO 6000 Blackwell (SM120), Qwen3.8-27B NVFP4 can run on an experimental modeling_v2 target instead of the built-in implementation: one target serves the model on one GPU, and a second splits it over two GPUs by tensor parallelism. A target is used when `modeling_v2` is `auto` (the default) or `require` and all of the following hold:
 
-* The checkpoint is the ModelOpt `MIXED_PRECISION` export of Qwen3.8-27B: FP8 attention and GDN projections, NVFP4 MLP and LM head (for example, RadixArk/Qwen3.8-27B-NVFP4).
-* One GPU (`tensor_parallel_size: 1`) and no speculative decoding.
+* The checkpoint is the ModelOpt `MIXED_PRECISION` export of Qwen3.8-27B: FP8 attention and GDN projections, NVFP4 MLP and LM head (for example, nvidia/Qwen3.8-27B-NVFP4 or RadixArk/Qwen3.8-27B-NVFP4).
+* One GPU (`tensor_parallel_size: 1`), or two GPUs (`tensor_parallel_size: 2`) without pipeline or context parallelism and without attention data parallelism.
+* No speculative decoding, or one-model MTP-Eagle, which an MTP configuration with its default settings selects (for example, `speculative_config: {decoding_type: MTP, max_draft_len: 3}`).
 * An FP8 KV cache (`kv_cache_config.dtype: fp8`, or `auto` with a checkpoint that declares an FP8 KV cache) and `kv_cache_config.mamba_ssm_cache_dtype: int8`.
 * The model runs in bf16 (`dtype: auto` with this checkpoint, or `dtype: bfloat16`).
-* `attn_backend: TRTLLM`, KV cache manager V2, `prefill_cuda_graph_backend: disabled`, no LoRA, and no disaggregated serving.
-* The checkpoint's unscaled rope (no YaRN `factor`) and no `sparse_attention_config`.
+* `attn_backend: TRTLLM`, KV cache manager V2, `prefill_cuda_graph_backend: disabled` or `breakable` (`piecewise` compiles the model with torch.compile, which the targets do not support), no LoRA, and no disaggregated serving.
+* The checkpoint's unscaled rope (no YaRN `factor`), no `sparse_attention_config`, and no `max_attention_window` below `max_seq_len`.
 
-With `auto`, any other configuration falls back to the built-in implementation; with `require`, it raises an error. The built-in implementation does not accept `mamba_ssm_cache_dtype: int8`, so a configuration that keeps `int8` but misses another condition fails at startup instead of falling back: set `mamba_ssm_cache_dtype` to `auto` (or another supported dtype) whenever the target is not used. The target serves text only and refuses requests that carry images or video.
+Serve the two-GPU target on two GPUs under the same PCIe switch. Each layer all-reduces its outputs over the two GPUs twice per step, and on the measured nodes an all-reduce of one decode row took 5.4 µs between two such GPUs against 19-22 µs across CPU sockets.
 
-The target changes numerics. At load it requantizes the checkpoint's FP8 attention and GDN projections to NVFP4, which is lossy, and it stores the GDN recurrent state as int16 rows with one fp32 scale per row. Measured against the built-in implementation (bf16 recurrent state, otherwise the same settings):
+With `auto`, any other configuration falls back to the built-in implementation; with `require`, it raises an error. The built-in implementation does not accept `mamba_ssm_cache_dtype: int8`, so a configuration that keeps `int8` but misses another condition fails at startup instead of falling back: set `mamba_ssm_cache_dtype` to `auto` (or another supported dtype) whenever the target is not used. The targets serve text only and refuse requests that carry images or video.
+
+The targets change numerics. At load they requantize the checkpoint's FP8 attention and GDN projections to NVFP4, which is lossy, and they store the GDN recurrent state as int16 rows with one fp32 scale per row. Measured on the one-GPU target against the built-in implementation (bf16 recurrent state, otherwise the same settings):
 
 | Benchmark | modeling_v2 target | Built-in |
 |---|---:|---:|
@@ -196,9 +199,9 @@ The target changes numerics. At load it requantizes the checkpoint's FP8 attenti
 | IFBench | 78.60 | 78.67 |
 | SciCode | 45.04 | 46.15 |
 
-The target scores 89.46 on GSM8K.
+The one-GPU target scores 89.46 on GSM8K. With nvidia/Qwen3.8-27B-NVFP4 and MTP (`max_draft_len: 3`), GSM8K in thinking mode with the checkpoint card's sampling settings (temperature 1.0, top_p 0.95, top_k 20) scores 96.97% on one GPU and 96.89% on two.
 
-Set `modeling_v2: off` to keep the built-in numerics. Because `int8` recurrent state is only accepted by the target, also set `mamba_ssm_cache_dtype` to another value in that case.
+Set `modeling_v2: off` to keep the built-in numerics. Because `int8` recurrent state is only accepted by the targets, also set `mamba_ssm_cache_dtype` to another value in that case.
 
 ## Qwen3.5 GB300 NVL72 Agentic Disaggregated Serving
 
