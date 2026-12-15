@@ -35,12 +35,15 @@ from ...model_config import ModelConfig
 from ...peft.lora.layer import LoraLayer, LoraModuleType
 from ...pyexecutor.breakable_cuda_graph import (eager_on_graph,
                                                 is_in_breakable_cuda_graph)
+from ...pyexecutor.config_utils import (MAMBA2_FP32_HEADS_LAYOUT,
+                                        local_fp32_heads)
 from ...speculative import SpecMetadata
 from ...utils import get_model_extra_attrs, is_torch_compiling
 from ..linear import Linear, TensorParallelMode
 from .causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 from .causal_conv1d_triton import \
     causal_conv1d_update as causal_conv1d_update_triton
+from .fp32_heads_state import Mamba2Fp32HeadsState
 from .fuse_elementwise_ops import (extract_transpose_xbc_prefill,
                                    fused_split_rearrange_after_conv1d)
 from .layernorm_gated import RMSNorm as RMSNormGated
@@ -282,6 +285,18 @@ class Mamba2Mixer(nn.Module):
             config.quant_config.mamba_ssm_stochastic_rounding)
         self._philox_rounds = config.quant_config.mamba_ssm_philox_rounds
 
+        # kv_cache_config.mamba_ssm_fp32_heads: the listed heads keep a float32
+        # state inside the float16 pool; prefill scans in float32 and packs.
+        self._fp32_heads_state = None
+        self._prefill_state_dtype = self._mamba_ssm_cache_dtype
+        geometry = getattr(config, "ssm_state_pool_geometry", None)
+        if getattr(geometry, "layout", None) == MAMBA2_FP32_HEADS_LAYOUT:
+            heads = dict(geometry.fp32_heads).get(layer_idx, ())
+            self._fp32_heads_state = Mamba2Fp32HeadsState(
+                local_fp32_heads(heads, nheads, tp_size, self.mapping.tp_rank),
+                self.tp_nheads, head_dim, d_state, geometry.shape[0])
+            self._prefill_state_dtype = torch.float32
+
         # TODO: Update head_dims once flashinfer is updated.
         # Nemotron-v2-Nano (mamba_head_dim=80) is not supported by flashinfer yet.
         supported_head_dims = [64, 128]
@@ -426,6 +441,10 @@ class Mamba2Mixer(nn.Module):
                        n=self.d_state).to(dtype=torch.float32)
         dt_exp = repeat(self.dt_bias, "h -> h p", p=self.head_dim)
         d_exp = repeat(self.D, "h -> h p", p=self.head_dim)
+        # getattr: tests build mixers with __new__ and only the weights.
+        fp32_heads_state = getattr(self, "_fp32_heads_state", None)
+        if fp32_heads_state is not None:
+            fp32_heads_state.to(self.A.device)
         if '_A_expanded' not in self._buffers:
             self.register_buffer('_A_expanded', a_exp, persistent=False)
             self.register_buffer('_dt_bias_expanded', dt_exp, persistent=False)
@@ -627,9 +646,13 @@ class Mamba2Mixer(nn.Module):
             initial_states = None
             if mamba_metadata.use_initial_states:
                 # Rows without cached prefix state start SSM from zero.
+                if self._fp32_heads_state is not None:
+                    prior_states = self._fp32_heads_state.load(
+                        ssm_states, state_indices_p)
+                else:
+                    prior_states = ssm_states[state_indices_p]
                 initial_states = torch.where(
-                    has_initial_states[:, None, None, None],
-                    ssm_states[state_indices_p], 0)
+                    has_initial_states[:, None, None, None], prior_states, 0)
 
             current_ssm_states = mamba_chunk_scan_combined(
                 x_p,
@@ -652,15 +675,23 @@ class Mamba2Mixer(nn.Module):
                 return_final_states=False,
                 out=preallocated_ssm_out_p.view(1, num_prefill_tokens, -1,
                                                 self.head_dim),
-                state_dtype=self._mamba_ssm_cache_dtype,
+                state_dtype=self._prefill_state_dtype,
             )
 
             # copy new ssm state
-            ssm_states[state_indices_p] = current_ssm_states
+            if self._fp32_heads_state is not None:
+                self._fp32_heads_state.store(ssm_states, state_indices_p,
+                                             current_ssm_states)
+            else:
+                ssm_states[state_indices_p] = current_ssm_states
 
         if num_decodes > 0:
             is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
             ) and spec_metadata is not None
+            if is_target_verify and self._fp32_heads_state is not None:
+                raise NotImplementedError(
+                    "mamba_ssm_fp32_heads does not support speculative decoding"
+                )
             if is_target_verify:
                 # Speculative decoding only supported with Python path
                 assert layer_cache is not None, \
@@ -910,6 +941,21 @@ class Mamba2Mixer(nn.Module):
                         **ssu_extra,
                         **philox_kwargs,
                     )
+            elif self._fp32_heads_state is not None:
+                # Single-token decode, float32 heads in the float16 pool.
+                self._fp32_heads_state.update(ssm_states,
+                                              x_d,
+                                              dt_d[..., 0],
+                                              self.A,
+                                              B_d,
+                                              C_d,
+                                              self.D,
+                                              self.dt_bias,
+                                              state_indices_d,
+                                              out=preallocated_ssm_out_d.view(
+                                                  num_decodes, -1,
+                                                  self.head_dim),
+                                              dt_softplus=self.delta_softplus)
             else:
                 # Non-MTP single-token decode
                 # flashinfer reads x/B/C through their batch stride, so the

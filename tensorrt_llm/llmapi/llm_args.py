@@ -6972,6 +6972,17 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "but increase compute cost. Only used when mamba_ssm_stochastic_rounding is enabled."
     )
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    mamba_ssm_fp32_heads: Optional[Union[str, Dict[int, List[int]]]] = Field(
+        default=None,
+        description=
+        "Mamba2 heads whose SSM state stays in float32 while the other heads use the float16 cache: "
+        "a mapping from Mamba layer index to head indices (before tensor-parallel sharding), or the "
+        "path of a JSON file holding one. Meant for heads that decay too slowly for a float16 state "
+        "rounded to nearest. Requires mamba_ssm_cache_dtype='float16' without stochastic rounding and "
+        "the V2 KV cache manager; not supported with speculative decoding, disaggregated serving or "
+        "torch.compile.")
+
     tokens_per_block: int = Field(default=32,
                                   description="The number of tokens per block.")
 
