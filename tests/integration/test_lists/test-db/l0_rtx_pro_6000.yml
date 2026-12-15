@@ -107,6 +107,8 @@ l0_rtx_pro_6000:
   # - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[False] # hopper only
   # - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[True]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_235B_A22B::test_nvfp4_4gpus[latency_moe_cutlass] # 20 mins
+  - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp2/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp2::test_gsm8k
+  - accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp2/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp2::test_shared_prefix_retrieval
   - accuracy/test_glm53_flash.py::TestGLM53FlashNVFP4::test_tep[tp_size=4-ep_size=4]
   # - accuracy/test_llm_api_pytorch.py::TestQwen3_235B_A22B::test_nvfp4_4gpus[latency_moe_cutlass_eagle3] # failed
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_cutlass_ple_offload

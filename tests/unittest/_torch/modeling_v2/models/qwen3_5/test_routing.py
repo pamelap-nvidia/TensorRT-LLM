@@ -28,6 +28,9 @@ pytestmark = pytest.mark.cpu_only
 _SM120 = (12, 0)
 _DUMMY_MODEL = "/tmp/dummy_model"
 _TARGET = "models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1.modeling.ModelingV2Qwen3827BNvfp4Sm120Tp1"
+_TARGET_TP2 = (
+    "models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp2.modeling.ModelingV2Qwen3827BNvfp4Sm120Tp2"
+)
 # The engine settings the target serves: an fp8-e4m3 KV pool and the quantized
 # recurrent-state pool (int16 rows in an int8-typed pool).
 _SERVED_KV = dict(dtype="fp8", mamba_ssm_cache_dtype="int8")
@@ -134,6 +137,22 @@ def test_qwen38_27b_tp1_matches(mode):
     assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET
 
 
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_qwen38_27b_tp1_with_mtp_eagle_matches(mode):
+    """One-model MTP-Eagle, the mode a plain ``decoding_type: MTP`` config selects."""
+    config = _model_config(_qwen38_config(), spec_config=MTPDecodingConfig(max_draft_len=3))
+    assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET
+
+
+@pytest.mark.parametrize("spec", [False, True], ids=["no-spec", "mtp-eagle"])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_qwen38_27b_tp2_matches(mode, spec):
+    """Two ranks by tensor parallelism (no pipeline, context or attention-data parallelism)."""
+    spec_config = MTPDecodingConfig(max_draft_len=3) if spec else None
+    config = _model_config(_qwen38_config(), spec_config=spec_config, world_size=2, tp_size=2)
+    assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _TARGET_TP2
+
+
 def test_state_pool_rows_hold_two_code_bytes_per_element_and_the_row_scales():
     from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_8_27b_nvfp4__sm_120__tp1 import (  # noqa: E501
         state_pool,
@@ -190,10 +209,30 @@ def test_claimed_target_declares_a_manager_without_inforward_snapshots():
         (_qwen38_config(num_hidden_layers=48), None, {}, r"text shape \(48,"),
         (_qwen38_config(linear_value_head_dim=64), None, {}, r"text shape \(64, .*, 64, 4, 4,"),
         (_qwen38_config(linear_conv_kernel_dim=3), None, {}, r"text shape \(64, .*, 128, 3, 4,"),
-        (_qwen38_config(), None, dict(world_size=2, tp_size=2), "2 ranks"),
-        (_qwen38_config(), MTPDecodingConfig(max_draft_len=3), {}, "speculative decoding MTP"),
+        (_qwen38_config(), None, dict(world_size=4, tp_size=4), r"4 ranks \(tp 4"),
+        (
+            _qwen38_config(),
+            None,
+            dict(world_size=2, tp_size=2, enable_attention_dp=True),
+            "attention DP on",
+        ),
+        (_qwen38_config(), None, dict(world_size=2, pp_size=2), r"2 ranks \(tp 1, pp 2"),
+        (
+            _qwen38_config(),
+            MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True),
+            {},
+            "speculative decoding MTP;",
+        ),
     ],
-    ids=["other-shape", "linear-head-64", "conv-3", "tp2", "mtp"],
+    ids=[
+        "other-shape",
+        "linear-head-64",
+        "conv-3",
+        "tp4",
+        "tp2-attention-dp",
+        "pp2",
+        "mtp-vanilla",
+    ],
 )
 def test_near_misses_do_not_match(config, spec_config, mapping_kwargs, missed):
     model_config = _model_config(config, spec_config=spec_config, **mapping_kwargs)
