@@ -267,11 +267,38 @@ def route(
         # fmt: on
         return ModelingV2Qwen3827BNvfp4Sm120Tp1
 
+    # The same model split over two GPUs by tensor parallelism: each rank holds half of the attention
+    # and GDN heads and half of the MLP's intermediate dimension, and the ranks all-reduce the
+    # attention / GDN and MLP outputs (no attention DP, no pipeline or context parallelism).
+    if (
+        compute_capability == (12, 0)
+        and shape == _TEXT_SHAPE
+        and recipe
+        and mapping.world_size == 2
+        and mapping.tp_size == 2
+        and mapping.pp_size == 1
+        and getattr(mapping, "cp_size", 1) == 1
+        and not mapping.enable_attention_dp
+        and _spec_supported(spec_config)
+    ):
+        _check_layer_pattern(text)
+        _check_rope(text)
+        _check_runtime(model_config, llm_args)
+        _check_engine(kv_cache_quant_algo, engine_choices(model_config, llm_args))
+
+        # fmt: off
+        # isort: off
+        from .qwen3_8_27b_nvfp4__sm_120__tp2.modeling import ModelingV2Qwen3827BNvfp4Sm120Tp2
+        # isort: on
+        # fmt: on
+        return ModelingV2Qwen3827BNvfp4Sm120Tp2
+
     raise NoTarget(
         f"compute capability {compute_capability}, text shape {shape}, "
         f"{'the' if recipe else 'not the'} FP8/NVFP4 MIXED_PRECISION recipe, "
-        f"{mapping.world_size} ranks, speculative decoding "
+        f"{mapping.world_size} ranks (tp {mapping.tp_size}, pp {mapping.pp_size}, attention DP "
+        f"{'on' if mapping.enable_attention_dp else 'off'}), speculative decoding "
         f"{spec_config.spec_dec_mode.name if spec_config is not None else 'off'}; "
-        "the one qwen3_5 target is Qwen3.8-27B-NVFP4 on sm120, tp1, with one-model MTP-Eagle or "
-        "without speculative decoding"
+        "the qwen3_5 targets are Qwen3.8-27B-NVFP4 on sm120, tp1 or tp2 (no attention DP), with "
+        "one-model MTP-Eagle or without speculative decoding"
     )
